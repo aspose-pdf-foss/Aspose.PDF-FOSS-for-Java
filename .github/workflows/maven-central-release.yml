@@ -44,21 +44,64 @@ name: Publish to Maven Central
 #     Sonatype credentials on every real run; pair with Dependabot's
 #     github-actions ecosystem in the product repo to keep pins current
 #
-# Last validated: 2026-08-21 (MT036 hardening pass)
+# Hardening added (2026-09-23, cells/java stuck-publish incident):
+#   - waitUntil validated -> published (this lives in the product repo's
+#     pom.xml, governed by S-110 Step A5, not here) -- `validated` only
+#     confirms the Portal accepted the upload; publication happens
+#     afterwards and a failure there is never seen by the build. `published`
+#     blocks `mvn deploy` until the Portal reports the version actually
+#     published, so a release that never completes publishing fails the
+#     release job at the source. First proven in aspose-slides-foss.
+#   - The post-deploy check below used to be best-effort: 10 minutes of
+#     polling, ::warning:: (never a failure) if the artifact wasn't yet
+#     visible. Since real Central sync can take up to 4h, this gave no
+#     reliable signal either way -- confirmed live: aspose-cells-foss's
+#     v26.7.0 deploy reported green on 2026-07-22 (autoPublish was still
+#     false there, a separate bug) and the resulting Sonatype deployment
+#     sat validated-but-unpublished, undetected, for two months. Now polls
+#     for up to 4h and actually fails the run (::error::) plus opens/updates
+#     a `stuck-publish` GitHub issue if any artifact never lands.
+#
+# Last validated: 2026-09-23 (cells/java stuck-publish incident hardening)
+#
+# Hardening added (Phase C, mission-plan "pushed-last-updated-to-magical-thunder",
+# 2026-11-21):
+#   - A third trigger path: push to main (no paths: filter at the trigger level,
+#     to avoid push/tags+paths filter-combination ambiguity -- the new
+#     `auto-release-gate` job self-filters on whether pom.xml actually changed
+#     in the push). Lets a plain upstream version bump auto-publish with no
+#     human tag/Release step. See scripts/ci/release_decision.sh (copied into
+#     this repo by S-110 at .github/scripts/release_decision.sh) for the pure,
+#     unit-tested decision logic this job delegates to.
+#   - release-deploy now resolves tag/version/path once (the `resolved` step)
+#     from whichever of guard / auto-release-gate actually ran, instead of
+#     assuming `guard` always ran.
+#   - HARDEN-C2 (peer finding, aspose-org-a7, 2026-11-21): the publish
+#     idempotency marker is now re-read inside release-deploy, after the
+#     concurrency gate, instead of trusting guard's pre-concurrency value --
+#     a second queued run could see a stale "not yet published" snapshot.
+#   - HARDEN-C3: "Check version not already on Maven Central" in release-deploy
+#     now skips when the marker says already-published, instead of always
+#     running and failing a legitimate already-published re-run.
+#   - HARDEN-C4: the marker-upload retry loop now exits 1 after 3 failed
+#     attempts instead of falling through to `sleep 5`'s own exit 0.
+#   - HARDEN-C5: actions/github-script pinned to a SHA, matching this file's
+#     existing pinning convention for every other action.
 
 on:
   push:
     tags: ['v*', 'V*']
+    branches: [main]
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       target:
-        description: 'Dispatch target: ubuntu (default) or windows (self-hosted)'
+        description: 'Dispatch target: ubuntu (default), windows (self-hosted), or auto-check (dry-run the push-to-main auto-release decision against current main; never publishes)'
         required: false
         default: 'ubuntu'
         type: choice
-        options: [ubuntu, windows]
+        options: [ubuntu, windows, auto-check]
 
 permissions:
   contents: read               # least-privilege default; release-deploy alone elevates
@@ -68,15 +111,15 @@ jobs:
   # ── JOB 1: Ubuntu dry-run ────────────────────────────────────────────────────
   dry-run-ubuntu:
     name: Dry-run build — ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && inputs.target != 'windows'
+    if: github.event_name == 'workflow_dispatch' && inputs.target != 'windows' && inputs.target != 'auto-check'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Java 11 — no GPG (dry-run)
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '11'
@@ -151,10 +194,10 @@ jobs:
               Add-Content -Path $env:GITHUB_PATH -Value $_
           }
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Java 11 — no GPG (dry-run)
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '11'
@@ -231,6 +274,229 @@ jobs:
       - run: Write-Host '::notice::DEPLOY SKIPPED -- dry-run-windows'
         shell: powershell
 
+  # ── JOB: Auto-release gate (push to main; self-filters on pom.xml) ──────────
+  # Phase C (mission-plan "pushed-last-updated-to-magical-thunder", 2026-11-21):
+  # turns a plain "pom version bumped on main" push into the same
+  # release-deploy path a human tag/Release normally triggers, with no PAT and
+  # no second workflow (GITHUB_TOKEN-created tags/releases do not retrigger
+  # this workflow, so there is no duplicate-run risk). No `paths:` filter at
+  # the trigger level -- combining `tags:` and `branches:`+`paths:` on one
+  # `push:` block has ambiguous cross-filter semantics for tag pushes, so this
+  # job self-filters on whether pom.xml actually changed instead. Also runs
+  # read-only on workflow_dispatch(target=auto-check) for rehearsal/diagnosis
+  # (decides, never publishes).
+  auto-release-gate:
+    name: Auto-release gate (pom version bump on main)
+    if: >
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.target == 'auto-check')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      actions: read   # required for `gh run list` (the Build-workflow CI gate)
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      proceed: ${{ steps.decide.outputs.proceed }}
+      version: ${{ steps.decide.outputs.version }}
+      tag: ${{ steps.decide.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0   # need the pre-push pom.xml via `git show <before>:pom.xml`
+
+      - name: Self-filter -- did this push actually touch pom.xml?
+        id: filter
+        if: github.event_name == 'push'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "changed=unknown" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "$BEFORE_SHA" "${{ github.sha }}" -- pom.xml 2>/dev/null; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Java 11 -- no GPG (reads pom.xml only)
+        if: steps.filter.outputs.changed != 'false'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: '11'
+          cache: maven
+
+      - name: Resolve pom version AFTER (current SHA)
+        id: after
+        if: steps.filter.outputs.changed != 'false'
+        run: |
+          {
+            echo "version=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)"
+            echo "group_id=$(mvn help:evaluate -Dexpression=project.groupId -q -DforceStdout)"
+            echo "artifact_id=$(mvn help:evaluate -Dexpression=project.artifactId -q -DforceStdout)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Resolve pom version BEFORE (prior SHA for push; latest tag for auto-check dispatch)
+        id: before
+        if: steps.filter.outputs.changed != 'false'
+        env:
+          BEFORE_SHA: ${{ github.event_name == 'push' && github.event.before || '' }}
+        run: |
+          VER=""
+          if [ "${{ github.event_name }}" = "push" ]; then
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+              VER="$(git show "$BEFORE_SHA:pom.xml" 2>/dev/null | grep -m1 -oE '<version>[^<]+</version>' | sed -E 's#</?version>##g' || true)"
+            fi
+          else
+            # workflow_dispatch(auto-check): no git "before" exists -- compare
+            # against the latest existing release tag instead, so the dry-run
+            # answers "would the CURRENT state publish", not an always-unknown diff.
+            LATEST_TAG="$(git tag --list 'v*' 'V*' --sort=-version:refname | head -1)"
+            if [ -n "$LATEST_TAG" ]; then
+              VER="${LATEST_TAG#[vV]}"
+            fi
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Does a release tag already exist for this version?
+        id: tagcheck
+        if: steps.filter.outputs.changed != 'false'
+        run: |
+          VER="${{ steps.after.outputs.version }}"
+          if git ls-remote --tags origin "refs/tags/v${VER}" "refs/tags/V${VER}" 2>/dev/null | grep -q .; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Does the publish marker already exist for this version?
+        id: markercheck
+        if: steps.filter.outputs.changed != 'false'
+        run: |
+          VER="${{ steps.after.outputs.version }}"
+          FOUND=false
+          for T in "v${VER}" "V${VER}"; do
+            if gh release view "$T" --repo "${{ github.repository }}" --json assets \
+                 --jq '.assets[].name' 2>/dev/null | grep -qx 'maven-central-published.marker'; then
+              FOUND=true
+            fi
+          done
+          echo "exists=$FOUND" >> "$GITHUB_OUTPUT"
+
+      - name: Is this version already live on Maven Central?
+        id: centralcheck
+        if: steps.filter.outputs.changed != 'false'
+        run: |
+          VER="${{ steps.after.outputs.version }}"
+          STATUS="$(curl -s -o /dev/null -w "%{http_code}" \
+            "https://repo1.maven.org/maven2/org/aspose/aspose-pdf-foss/${VER}/")"
+          [ "$STATUS" = "200" ] && echo "live=true" >> "$GITHUB_OUTPUT" || echo "live=false" >> "$GITHUB_OUTPUT"
+
+      # Build is triggered by the same push and may still be running when this
+      # job reaches here -- a missing or stale CI signal must never
+      # auto-publish. Polls up to 20 minutes; a longer Build run than that
+      # surfaces as RD_CI_STATUS=timeout, which release_decision.sh treats as
+      # a hard failure, not a silent skip.
+      - name: Wait for Build workflow to conclude on this SHA
+        id: cigate
+        if: github.event_name == 'push' && steps.filter.outputs.changed != 'false'
+        run: |
+          SHA="${{ github.sha }}"
+          STATUS="timeout"
+          for i in $(seq 1 40); do
+            echo "Build-workflow poll attempt $i/40 for $SHA"
+            RUN_JSON="$(gh run list --repo "${{ github.repository }}" --workflow build.yml \
+              --json headSha,status,conclusion --jq ".[] | select(.headSha==\"$SHA\")" 2>/dev/null | head -1)"
+            if [ -n "$RUN_JSON" ]; then
+              RUN_STATUS="$(echo "$RUN_JSON" | jq -r .status)"
+              if [ "$RUN_STATUS" = "completed" ]; then
+                STATUS="$(echo "$RUN_JSON" | jq -r .conclusion)"
+                break
+              fi
+            fi
+            sleep 30
+          done
+          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+
+      - name: Decide
+        id: decide
+        if: steps.filter.outputs.changed != 'false'
+        env:
+          RD_VERSION_BEFORE: ${{ steps.before.outputs.version }}
+          RD_VERSION_AFTER: ${{ steps.after.outputs.version }}
+          RD_GROUP_ID: ${{ steps.after.outputs.group_id }}
+          RD_ARTIFACT_ID: ${{ steps.after.outputs.artifact_id }}
+          RD_EXPECTED_GROUP_ID: org.aspose
+          RD_EXPECTED_ARTIFACT_ID: 'aspose-pdf-foss'
+          RD_TAG_EXISTS: ${{ steps.tagcheck.outputs.exists }}
+          RD_MARKER_EXISTS: ${{ steps.markercheck.outputs.exists }}
+          RD_CENTRAL_LIVE: ${{ steps.centralcheck.outputs.live }}
+          RD_CI_STATUS: ${{ github.event_name == 'push' && steps.cigate.outputs.status || 'success' }}
+          RD_AUTO_RELEASE: ${{ vars.AUTO_RELEASE != 'false' }}
+        run: |
+          set +e
+          OUT="$(bash .github/scripts/release_decision.sh 2>&1)"
+          RC=$?
+          set -e
+          echo "$OUT"
+          DECISION="$(echo "$OUT" | sed -n 's/^decision=//p')"
+          REASON="$(echo "$OUT" | sed -n 's/^reason=//p')"
+          if [ -z "$DECISION" ]; then
+            echo "## Auto-release decision: ERROR (release_decision.sh exited $RC before producing a decision -- see the log above for the real cause)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## Auto-release decision: $DECISION ($REASON)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "::notice::auto-check dry-run -- decision=$DECISION reason=$REASON (nothing published)"
+            exit 0
+          fi
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::auto-release-gate FAILED: $REASON"
+            exit 1
+          fi
+          if [ "$DECISION" = "release" ]; then
+            {
+              echo "proceed=true"
+              echo "version=${{ steps.after.outputs.version }}"
+              echo "tag=v${{ steps.after.outputs.version }}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::auto-release-gate: skip ($REASON)"
+          fi
+
+      - name: Open or update release-failed issue (auto path failure)
+        if: failure() && github.event_name == 'push'
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        with:
+          script: |
+            const title = 'Auto-release gate failed for a pom.xml version bump';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              'The auto-release gate failed while deciding whether to publish a pom.xml version bump on `main`.',
+              '',
+              `Workflow run: ${runUrl}`,
+              '',
+              'This does NOT mean a bad version was published -- the gate failing means nothing was published.',
+              'Check the run log for the specific reason (CI not green, or an unexpected error).',
+            ].join('\n');
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner, repo: context.repo.repo, state: 'open', labels: 'release-failed',
+            });
+            const existing = issues.find((i) => i.title === title);
+            if (existing) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo, issue_number: existing.number,
+                body: `Recurred at ${new Date().toISOString()}.\n\n${body}`,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner, repo: context.repo.repo, title, body, labels: ['release-failed'],
+              });
+            }
+
   # ── JOB 3: Guard — resolve release identity, reject invalid runs ────────────
   guard:
     name: Guard and resolve release identity
@@ -274,12 +540,12 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: refs/tags/${{ steps.resolve.outputs.tag }}
 
       - name: Set up Java 11 — no GPG (guard reads pom.xml only)
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '11'
@@ -323,24 +589,60 @@ jobs:
   # ── JOB 4: Release deploy (tag push OR release published) ───────────────────
   release-deploy:
     name: Build, sign, and deploy Maven release
-    needs: guard
-    if: needs.guard.outputs.proceed == 'true'
+    needs: [guard, auto-release-gate]
+    # guard and auto-release-gate are mutually exclusive by trigger (see their
+    # own `if:` conditions) -- exactly one runs for any given trigger, the
+    # other reports `skipped` (not failure), so this never implicitly requires
+    # both. always() makes that explicit rather than relying on skip-vs-failure
+    # default semantics.
+    if: >
+      always() &&
+      (needs.guard.outputs.proceed == 'true' || needs.auto-release-gate.outputs.proceed == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: write            # required to create the GitHub Release / upload the marker asset
       issues: write               # required to open/update a stuck-publish incident issue
     concurrency:
-      group: maven-central-publish-${{ needs.guard.outputs.version }}
+      group: maven-central-publish-${{ needs.guard.outputs.version || needs.auto-release-gate.outputs.version }}
       cancel-in-progress: false  # never kill a run that may be mid-upload to Central Portal
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Resolve tag/version/path for this trigger (tag/release vs auto push)
+        id: resolved
+        run: |
+          GUARD_TAG="${{ needs.guard.outputs.tag }}"
+          if [ -n "$GUARD_TAG" ]; then
+            {
+              echo "tag=$GUARD_TAG"
+              echo "version=${{ needs.guard.outputs.version }}"
+              echo "is_auto=false"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "tag=${{ needs.auto-release-gate.outputs.tag }}"
+              echo "version=${{ needs.auto-release-gate.outputs.version }}"
+              echo "is_auto=true"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: refs/tags/${{ needs.guard.outputs.tag }}
+          ref: ${{ steps.resolved.outputs.is_auto == 'true' && github.sha || format('refs/tags/{0}', steps.resolved.outputs.tag) }}
+
+      - name: Re-check publish idempotency marker (post-concurrency-gate; HARDEN-C2)
+        id: marker_recheck
+        run: |
+          TAG="${{ steps.resolved.outputs.tag }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" --json assets \
+               --jq '.assets[].name' 2>/dev/null | grep -qx 'maven-central-published.marker'; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up Java 11 with GPG import
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '11'
@@ -352,8 +654,9 @@ jobs:
           gpg-passphrase: GPG_PASSPHRASE
 
       - name: Check version not already on Maven Central
+        if: steps.marker_recheck.outputs.already_published != 'true'
         run: |
-          VER="${{ needs.guard.outputs.version }}"
+          VER="${{ steps.resolved.outputs.version }}"
           STATUS="$(curl -s -o /dev/null -w "%{http_code}" \
             "https://repo1.maven.org/maven2/org/aspose/aspose-pdf-foss/${VER}/")"
           [ "$STATUS" = "200" ] && { echo "Version ${VER} already on Maven Central — nothing to do"; exit 1; } \
@@ -373,9 +676,21 @@ jobs:
       # Release.
       - name: Ensure GitHub Release exists (idempotent)
         run: |
-          TAG="${{ needs.guard.outputs.tag }}"
+          TAG="${{ steps.resolved.outputs.tag }}"
+          IS_AUTO="${{ steps.resolved.outputs.is_auto }}"
           if gh release view "$TAG" --repo "${{ github.repository }}" > /dev/null 2>&1; then
             echo "Release $TAG already exists — leaving title/notes as-is"
+          elif [ "$IS_AUTO" = "true" ]; then
+            # No tag exists yet for the auto path -- target the exact commit
+            # the push built and the CI gate validated, not whatever `main`
+            # happens to point at by the time this step runs.
+            gh release create "$TAG" \
+              --repo "${{ github.repository }}" \
+              --title "Release $TAG" \
+              --target "${{ github.sha }}" \
+              --generate-notes \
+              --latest
+            echo "Created GitHub Release $TAG at ${{ github.sha }}"
           else
             gh release create "$TAG" \
               --repo "${{ github.repository }}" \
@@ -386,7 +701,7 @@ jobs:
           fi
 
       - name: Build, package, and sign
-        if: needs.guard.outputs.already_published != 'true'
+        if: steps.marker_recheck.outputs.already_published != 'true'
         env:
           MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
           MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
@@ -394,10 +709,10 @@ jobs:
         run: mvn -B clean verify -DskipTests
 
       - name: Verify 6 artifacts (3 jars + 3 signatures)
-        if: needs.guard.outputs.already_published != 'true'
+        if: steps.marker_recheck.outputs.already_published != 'true'
         run: |
           AID="aspose-pdf-foss"
-          VER="${{ needs.guard.outputs.version }}"
+          VER="${{ steps.resolved.outputs.version }}"
           for f in \
             "target/${AID}-${VER}.jar" \
             "target/${AID}-${VER}-sources.jar" \
@@ -410,15 +725,15 @@ jobs:
           echo "All 6 artifacts present."
 
       - name: Verify clean working tree
-        if: needs.guard.outputs.already_published != 'true'
+        if: steps.marker_recheck.outputs.already_published != 'true'
         run: |
           git diff --exit-code
           git diff --cached --exit-code
           [ -z "$(git ls-files --others --exclude-standard)" ] \
             || { echo "Untracked files after build"; exit 1; }
 
-      - name: Deploy to Maven Central (autoPublish=true, waitUntil=validated)
-        if: needs.guard.outputs.already_published != 'true'
+      - name: Deploy to Maven Central (autoPublish=true, waitUntil=published)
+        if: steps.marker_recheck.outputs.already_published != 'true'
         env:
           MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
           MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
@@ -426,48 +741,56 @@ jobs:
         run: mvn -B deploy -DskipTests
 
       - name: Record Maven Central publish marker
-        if: needs.guard.outputs.already_published != 'true'
+        if: steps.marker_recheck.outputs.already_published != 'true'
         run: |
-          TAG="${{ needs.guard.outputs.tag }}"
+          TAG="${{ steps.resolved.outputs.tag }}"
           # `gh release upload FILE#LABEL` sets a display LABEL, not the actual
           # asset filename -- the asset name is always the local file's own
-          # basename. The prior version of this step used `mktemp` (a random
+          # basename. A prior version of this step used `mktemp` (a random
           # basename) with a `#maven-central-published.marker` label suffix,
           # which uploaded successfully but under the WRONG asset name -- the
           # guard job's `Check publish idempotency marker` step (which greps
           # for the literal name `maven-central-published.marker`) could never
-          # find it. Confirmed live 2026-08-21 (26.8.0 release): a redundant
-          # second trigger for the same version correctly reached this point
-          # undetected and re-attempted `mvn deploy`, which failed only because
-          # Sonatype Central Portal's own server-side duplicate-coordinate
-          # rejection caught it -- a real safety net, but not the graceful,
-          # silent no-op this marker was designed to provide. Fix: create the
-          # marker file in a temp DIRECTORY with the exact desired basename, so
-          # no `#label` rename trick is needed.
+          # find it. Confirmed live 2026-08-21 (MT036 26.8.0 release): a
+          # redundant second trigger for the same version correctly reached
+          # this point undetected and re-attempted `mvn deploy`, which failed
+          # only because Sonatype Central Portal's own server-side duplicate-
+          # coordinate rejection caught it ("Component with coordinate ... is
+          # currently being published in another deployment") -- a real safety
+          # net, but not the graceful, silent no-op this marker was designed
+          # to provide, and it left a misleading red/failed run for a
+          # publish that actually succeeded. Fix: create the marker file
+          # in a temp DIRECTORY with the exact desired basename, so no
+          # `#label` rename trick is needed.
           MARKER_DIR="$(mktemp -d)"
           MARKER="$MARKER_DIR/maven-central-published.marker"
           {
-            echo "version=${{ needs.guard.outputs.version }}"
+            echo "version=${{ steps.resolved.outputs.version }}"
             echo "tag=$TAG"
             echo "published_by_run=${{ github.run_id }}"
             echo "published_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } > "$MARKER"
+          UPLOADED=false
           for i in 1 2 3; do
             gh release upload "$TAG" "$MARKER" \
-              --repo "${{ github.repository }}" --clobber && break
+              --repo "${{ github.repository }}" --clobber && { UPLOADED=true; break; }
             echo "gh release upload attempt $i failed, retrying..."; sleep 5
           done
+          if [ "$UPLOADED" != "true" ]; then
+            echo "::error::Failed to upload maven-central-published.marker after 3 attempts -- the deploy may have succeeded but is not recorded as idempotent. Investigate central.sonatype.com and this Release's assets before any retry."
+            exit 1
+          fi
 
       - name: Skip notice (already published by a prior run)
-        if: needs.guard.outputs.already_published == 'true'
-        run: echo "::notice::Publish marker found for ${{ needs.guard.outputs.tag }} — a prior run already deployed this version. Skipping build/sign/deploy."
+        if: steps.marker_recheck.outputs.already_published == 'true'
+        run: echo "::notice::Publish marker found for ${{ steps.resolved.outputs.tag }} — a prior run already deployed this version. Skipping build/sign/deploy."
 
       - name: Verify artifact actually reached Maven Central
         id: verify
-        if: needs.guard.outputs.already_published != 'true'
+        if: steps.marker_recheck.outputs.already_published != 'true'
         run: |
           AID="aspose-pdf-foss"
-          VER="${{ needs.guard.outputs.version }}"
+          VER="${{ steps.resolved.outputs.version }}"
           SUFFIXES=(".jar" ".pom" "-sources.jar")
           for i in $(seq 1 48); do
             ALL_OK=true
@@ -488,10 +811,10 @@ jobs:
 
       - name: Open or update incident issue on stuck publish
         if: failure() && steps.verify.outcome == 'failure'
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
-            const version = '${{ needs.guard.outputs.version }}';
+            const version = '${{ steps.resolved.outputs.version }}';
             const title = `Maven Central publish stuck: ${version} never went live`;
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const body = [
