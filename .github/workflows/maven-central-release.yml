@@ -111,7 +111,7 @@ jobs:
   # ── JOB 1: Ubuntu dry-run ────────────────────────────────────────────────────
   dry-run-ubuntu:
     name: Dry-run build — ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && inputs.target != 'windows'
+    if: github.event_name == 'workflow_dispatch' && inputs.target != 'windows' && inputs.target != 'auto-check'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -407,7 +407,7 @@ jobs:
           STATUS="timeout"
           for i in $(seq 1 40); do
             echo "Build-workflow poll attempt $i/40 for $SHA"
-            RUN_JSON="$(gh run list --repo "${{ github.repository }}" --workflow Build.yml \
+            RUN_JSON="$(gh run list --repo "${{ github.repository }}" --workflow build.yml \
               --json headSha,status,conclusion --jq ".[] | select(.headSha==\"$SHA\")" 2>/dev/null | head -1)"
             if [ -n "$RUN_JSON" ]; then
               RUN_STATUS="$(echo "$RUN_JSON" | jq -r .status)"
