@@ -25,6 +25,41 @@ import static org.junit.jupiter.api.Assertions.*;
 class CheckboxFieldAppearanceTest {
 
     @Test
+    void groupValueUpdatesEachWidgetAppearanceState() {
+        org.aspose.pdf.engine.pdfobjects.PdfArray kids = new org.aspose.pdf.engine.pdfobjects.PdfArray();
+        PdfDictionary first = widgetWithState("ALN");
+        PdfDictionary second = widgetWithState("NONC");
+        kids.add(first);
+        kids.add(new org.aspose.pdf.engine.pdfobjects.PdfObjectReference(
+                new org.aspose.pdf.engine.pdfobjects.PdfObjectKey(12, 0), key -> second));
+        PdfDictionary parent = new PdfDictionary();
+        parent.set("Kids", kids);
+        CheckboxField field = new CheckboxField(parent, null, "group");
+
+        field.setValue("ALN");
+        assertEquals("ALN", parent.getNameAsString("V"));
+        assertEquals("ALN", first.getNameAsString("AS"));
+        assertEquals("Off", second.getNameAsString("AS"));
+        field.setValue("NONC");
+        assertEquals("Off", first.getNameAsString("AS"));
+        assertEquals("NONC", second.getNameAsString("AS"));
+        field.setValue("Off");
+        assertEquals("Off", first.getNameAsString("AS"));
+        assertEquals("Off", second.getNameAsString("AS"));
+    }
+
+    private static PdfDictionary widgetWithState(String state) {
+        PdfDictionary states = new PdfDictionary();
+        states.set(state, new PdfDictionary());
+        states.set("Off", new PdfDictionary());
+        PdfDictionary appearance = new PdfDictionary();
+        appearance.set("N", states);
+        PdfDictionary widget = new PdfDictionary();
+        widget.set("AP", appearance);
+        return widget;
+    }
+
+    @Test
     void newCheckbox_withRect_hasNonNullAppearance() throws Exception {
         try (Document doc = new Document()) {
             Page page = doc.getPages().add();

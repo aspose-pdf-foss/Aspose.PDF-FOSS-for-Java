@@ -15,5 +15,7 @@ public enum BorderSide {
     /** Only the left side is drawn. */
     Left,
     /** Only the right side is drawn. */
-    Right
+    Right,
+    /** The four outer sides are drawn. */
+    Box
 }

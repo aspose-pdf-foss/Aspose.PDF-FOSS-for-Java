@@ -88,4 +88,42 @@ public class BlendCompositeTest {
         assertEquals("Normal", state.getBlendMode());
         assertEquals("Multiply", copy.getBlendMode());
     }
+
+    @Test
+    public void packedAndComponentRastersProduceIdenticalBlends() {
+        for (String mode : new String[]{"Multiply", "Screen", "Overlay", "Darken", "Lighten", "Difference",
+                "ColorDodge", "ColorBurn", "HardLight", "SoftLight", "Exclusion"}) {
+            for (int source : new int[]{0x00a44218, 0x48a44218, 0xffa44218}) {
+                for (int background : new int[]{0x0025d06b, 0x8025d06b, 0xff25d06b}) {
+                    int packed = blendPixel(BufferedImage.TYPE_INT_ARGB, mode, source, background);
+                    int component = blendPixel(BufferedImage.TYPE_4BYTE_ABGR, mode, source, background);
+                    assertEquals(component, packed, mode + " must not depend on raster representation");
+                }
+            }
+        }
+    }
+
+    @Test
+    public void softLightUsesThePdfBlendCurve() {
+        BufferedImage img = new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB);
+        img.setRGB(0, 0, 0xff404040);
+        Graphics2D g = img.createGraphics();
+        g.setComposite(BlendComposite.groupComposite("SoftLight", 1f));
+        g.setColor(new Color(255, 255, 255));
+        g.fillRect(0, 0, 1, 1);
+        g.dispose();
+        assertEquals(128, img.getRGB(0, 0) & 255, 1);
+    }
+
+    private int blendPixel(int imageType, String mode, int source, int background) {
+        BufferedImage src = new BufferedImage(1, 1, imageType);
+        BufferedImage dst = new BufferedImage(1, 1, imageType);
+        src.setRGB(0, 0, source);
+        dst.setRGB(0, 0, background);
+        Graphics2D g = dst.createGraphics();
+        g.setComposite(BlendComposite.groupComposite(mode, 0.65f));
+        g.drawImage(src, 0, 0, null);
+        g.dispose();
+        return dst.getRGB(0, 0);
+    }
 }

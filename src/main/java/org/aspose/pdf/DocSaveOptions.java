@@ -32,9 +32,8 @@ public class DocSaveOptions extends SaveOptions {
 
     /**
      * Target Word format (Aspose {@code DocSaveOptions.DocFormat}). The FOSS
-     * writer emits OOXML only: {@link #Doc} is accepted for API compatibility
-     * and produces a {@code .docx}-structured package (binary Word 97 output
-     * is not supported).
+     * writer supports only {@link #DocX}; requesting {@link #Doc} fails rather
+     * than producing a misleading OOXML package.
      */
     public enum DocFormat {
         /** Word 97-2003 request — served as OOXML (no binary writer). */
@@ -121,8 +120,8 @@ public class DocSaveOptions extends SaveOptions {
     }
 
     /**
-     * Sets the target Word format. See {@link DocFormat#Doc} for the
-     * binary-format caveat.
+     * Sets the target Word format. {@link DocFormat#Doc} is rejected at save
+     * time because no binary Word 97 serializer is available.
      *
      * @param format the format; {@code null} resets to {@link DocFormat#DocX}
      */

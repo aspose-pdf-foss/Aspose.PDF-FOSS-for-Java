@@ -35,9 +35,7 @@ import org.junit.jupiter.api.Test;
  */
 public class MergePagesFlowCompactTest {
 
-    // NOTE: the interactive local-path probes (merge/columns/HTML/DOCX against
-    // files under D:\Aspose.PDF, writing into out\) were moved to the gitignored
-    // ManualProbes class. This file keeps only the self-contained, CI-safe test.
+    // The interactive local-path probes live in the internal test module.
 
     @Test
     public void mergePageCollectionsThenCompactFlow() throws IOException {

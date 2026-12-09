@@ -41,10 +41,21 @@ public final class StructuralHtmlPipeline {
      * @throws IOException if page content cannot be read or external images cannot be written
      */
     public static String toHtml(Document doc, HtmlSaveOptions options) throws IOException {
+        return toHtml(doc, options, 0);
+    }
+
+    /** Converts a selected source page while retaining tagged structure.
+     * @param doc source document
+     * @param options output options
+     * @param pageNumber one-based selected page, or zero for all pages
+     * @return HTML markup
+     * @throws IOException if conversion fails
+     */
+    public static String toHtml(Document doc, HtmlSaveOptions options, int pageNumber) throws IOException {
         if (options == null) {
             options = new HtmlSaveOptions();
         }
-        SdmDocument sdm = buildStructuralSdm(doc, options);
+        SdmDocument sdm = buildStructuralSdm(doc, options, false, false, pageNumber);
         HtmlWriterOptions writerOptions = new HtmlWriterOptions();
         if (!options.isEmbedImages()) {
             writerOptions.setImageMode(HtmlWriterOptions.ImageMode.EXTERNAL);
@@ -109,13 +120,19 @@ public final class StructuralHtmlPipeline {
      */
     public static SdmDocument buildStructuralSdm(Document doc, HtmlSaveOptions options,
             boolean flowTarget, boolean forceFixedPages) throws IOException {
+        return buildStructuralSdm(doc, options, flowTarget, forceFixedPages, 0);
+    }
+
+    private static SdmDocument buildStructuralSdm(Document doc, HtmlSaveOptions options,
+            boolean flowTarget, boolean forceFixedPages, int selectedPage) throws IOException {
         if (doc == null) {
             throw new IllegalArgumentException("document must not be null");
         }
         if (options == null) {
             options = new HtmlSaveOptions();
         }
-        PdfSdmReader.Result projection = new PdfSdmReader().read(doc);
+        PdfSdmReader.Result projection = selectedPage == 0 ? new PdfSdmReader().read(doc)
+                : new PdfSdmReader().read(doc, null, selectedPage);
         SdmDocument sdm = projection.getSdm();
         // Tint runs marked by a redaction/highlight annotation BEFORE enrichment,
         // while each run still maps 1:1 to a geometry box; the tint then rides the
@@ -133,7 +150,7 @@ public final class StructuralHtmlPipeline {
                 LOG.warning("link-annotation projection failed — continuing without: " + e);
             }
         }
-        enrich(doc, projection, options);
+        enrich(doc, projection, options, selectedPage);
         // Presentation-layer cleanup for the reflowed view only — kept OUT of
         // enrich() so the core PDF→SDM projection stays lossless (the two-link
         // oracle guards that contract). A page-less reflow stream has no place for
@@ -183,7 +200,7 @@ public final class StructuralHtmlPipeline {
         org.aspose.pdf.sdm.enrich.ReadingOrderNormalizer.normalize(sdm, projection.getPgm());
         // Reinstate the page's text margins so the reflowed body is inset from the
         // edges the way the source is, instead of jammed flush against the left.
-        recordPageMargins(sdm, projection.getPgm());
+        recordPageMargins(sdm, projection.getPgm(), selectedPage);
         return sdm;
     }
 
@@ -197,12 +214,13 @@ public final class StructuralHtmlPipeline {
      * the 95th-percentile highest line. Every page shares the same margins, so the
      * percentiles are dominated by the true, repeated text-column edges.
      */
-    private static void recordPageMargins(SdmDocument sdm, org.aspose.pdf.pgm.PgmModel pgm) {
+    private static void recordPageMargins(SdmDocument sdm, org.aspose.pdf.pgm.PgmModel pgm, int selectedPage) {
         if (pgm.getPages().isEmpty()) {
             return;
         }
-        double pageW = pgm.getPages().get(0).getWidth();
-        double pageH = pgm.getPages().get(0).getHeight();
+        org.aspose.pdf.pgm.PgmPage referencePage = pgm.getPages().get(selectedPage == 0 ? 0 : selectedPage - 1);
+        double pageW = referencePage.getWidth();
+        double pageH = referencePage.getHeight();
         java.util.List<Double> lefts = new java.util.ArrayList<>();
         java.util.List<Double> rights = new java.util.ArrayList<>();
         java.util.List<Double> tops = new java.util.ArrayList<>();
@@ -252,10 +270,15 @@ public final class StructuralHtmlPipeline {
      * @param options    save options controlling the heuristics toggle
      */
     static void enrich(Document doc, PdfSdmReader.Result projection, HtmlSaveOptions options) {
+        enrich(doc, projection, options, 0);
+    }
+
+    private static void enrich(Document doc, PdfSdmReader.Result projection, HtmlSaveOptions options,
+                               int selectedPage) {
         try {
             if (org.aspose.pdf.sdm.enrich.TaggedSdmEnricher.isTagged(doc)) {
                 boolean applied = new org.aspose.pdf.sdm.enrich.TaggedSdmEnricher()
-                        .enrich(doc, projection.getSdm(), projection.getPgm());
+                        .enrich(doc, projection.getSdm(), projection.getPgm(), selectedPage);
                 LOG.fine(() -> "structural enrichment: tagged tree "
                         + (applied ? "applied" : "present but not applied"));
                 // Many tagged trees are shallow and never mark their visual tables
@@ -275,12 +298,15 @@ public final class StructuralHtmlPipeline {
                 LOG.fine(() -> "structural enrichment: shallow (heuristics disabled)");
             }
         } catch (IOException | RuntimeException e) {
+            if (selectedPage != 0 && e instanceof UnsupportedOperationException)
+                throw (UnsupportedOperationException) e;
+            if (selectedPage != 0) throw new IllegalStateException("Cannot safely select tagged structure", e);
             LOG.warning("tagged enrichment failed — falling back to shallow structural: " + e);
         }
         // Recover raster images the shallow reader missed (form-nested / inline)
         // so a cover collage or form-wrapped photo is not lost from the flow.
         org.aspose.pdf.sdm.enrich.ImagePlacementEnricher.enrich(
-                doc, projection.getSdm(), projection.getPgm());
+                doc, projection.getSdm(), projection.getPgm(), selectedPage);
         // Coloured fill rectangles → block background-colour (reflow-safe).
         org.aspose.pdf.sdm.enrich.FillBackgroundEnricher.enrich(
                 projection.getSdm(), projection.getPgm());

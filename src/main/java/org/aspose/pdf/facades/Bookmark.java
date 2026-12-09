@@ -21,6 +21,7 @@ public class Bookmark {
     private String action;
     private int level;
     private ExplicitDestination destination;
+    private String namedDestination;
     private double pageDisplayZoom;
     private List<Bookmark> childItems;
 
@@ -140,6 +141,20 @@ public class Bookmark {
      */
     public void setDestination(ExplicitDestination destination) {
         this.destination = destination;
+        this.namedDestination = null;
+    }
+
+    /** Returns the name of the destination, if this bookmark uses one.
+     * @return named destination, or null */
+    public String getNamedDestination() {
+        return namedDestination;
+    }
+
+    /** Sets a named destination reference, replacing any explicit destination.
+     * @param name destination name, or null to clear it */
+    public void setNamedDestination(String name) {
+        this.namedDestination = name;
+        this.destination = null;
     }
 
     /**
@@ -149,7 +164,7 @@ public class Bookmark {
      * @param dest the explicit destination
      */
     public void setPageDisplay(ExplicitDestination dest) {
-        this.destination = dest;
+        setDestination(dest);
     }
 
     /**

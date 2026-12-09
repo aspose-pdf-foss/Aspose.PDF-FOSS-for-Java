@@ -60,4 +60,22 @@ public class Collection {
     public int getCount() {
         return document != null ? document.getEmbeddedFiles().size() : 0;
     }
+
+    /** Returns the name of the portfolio entry initially displayed by a viewer.
+     * @return the default entry name, or null if no default is specified
+     */
+    public String getDefaultEntry() {
+        if (document == null) return null;
+        try {
+            org.aspose.pdf.engine.pdfobjects.PdfBase value = document.getCatalog().get("Collection");
+            if (value instanceof org.aspose.pdf.engine.pdfobjects.PdfObjectReference) {
+                value = ((org.aspose.pdf.engine.pdfobjects.PdfObjectReference) value).dereference();
+            }
+            // ISO 32000-1, Table 155: /D names an entry in the EmbeddedFiles name tree.
+            return value instanceof org.aspose.pdf.engine.pdfobjects.PdfDictionary
+                    ? ((org.aspose.pdf.engine.pdfobjects.PdfDictionary) value).getString("D") : null;
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("Cannot read collection default entry", e);
+        }
+    }
 }

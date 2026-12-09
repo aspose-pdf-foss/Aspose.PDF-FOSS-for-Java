@@ -15,6 +15,12 @@ import java.util.List;
  */
 public abstract class TextShowOperator extends TextOperator {
 
+    /** Returns the text character codes emitted by this operator.
+     * The active font is needed to interpret these codes as document text.
+     * @return the operator's text
+     */
+    public abstract String getText();
+
     /**
      * Creates a text showing operator with the given name and no operands.
      *

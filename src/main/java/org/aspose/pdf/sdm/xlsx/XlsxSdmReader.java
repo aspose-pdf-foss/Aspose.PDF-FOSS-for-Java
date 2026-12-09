@@ -11,8 +11,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.logging.Logger;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 
 import javax.xml.parsers.DocumentBuilderFactory;
 
@@ -33,6 +31,8 @@ import org.aspose.pdf.sdm.Table;
 import org.aspose.pdf.sdm.TableCell;
 import org.aspose.pdf.sdm.TableRow;
 import org.aspose.pdf.sdm.TextStyle;
+import org.aspose.pdf.sdm.OoxmlReadLimits;
+import org.aspose.pdf.sdm.OoxmlZipReader;
 
 /**
  * Office Open XML spreadsheet ({@code .xlsx}) &rarr; Semantic Document Model
@@ -50,6 +50,21 @@ public final class XlsxSdmReader {
 
     private static final Logger LOG = Logger.getLogger(XlsxSdmReader.class.getName());
     private static final LocalDate EXCEL_EPOCH = LocalDate.of(1899, 12, 30);
+
+    private final OoxmlReadLimits readLimits;
+
+    /** Creates a reader with bounded OOXML resource limits. */
+    public XlsxSdmReader() {
+        this(new OoxmlReadLimits());
+    }
+
+    /** Creates a reader with caller-selected OOXML resource limits. */
+    public XlsxSdmReader(OoxmlReadLimits limits) {
+        if (limits == null) {
+            throw new IllegalArgumentException("OOXML read limits must not be null");
+        }
+        this.readLimits = limits.copy();
+    }
 
     private Map<String, byte[]> parts;
     private List<String> sharedStrings = new ArrayList<>();
@@ -98,17 +113,51 @@ public final class XlsxSdmReader {
      * @throws IOException if the package cannot be read
      */
     public SdmDocument read(byte[] xlsx) throws IOException {
-        parts = unzip(xlsx);
+        resetReadState();
+        if (xlsx == null) {
+            throw new IllegalArgumentException("xlsx bytes must not be null");
+        }
+        parts = OoxmlZipReader.read(xlsx, readLimits);
+        return readParts();
+    }
+
+    /**
+     * Reads an {@code .xlsx} package from a stream.
+     *
+     * @param in the input stream
+     * @return the SDM document
+     * @throws IOException if the package cannot be read
+     */
+    public SdmDocument read(InputStream in) throws IOException {
+        resetReadState();
+        if (in == null) {
+            throw new IllegalArgumentException("input stream must not be null");
+        }
+        parts = OoxmlZipReader.read(in, readLimits);
+        return readParts();
+    }
+
+    /** Clears package and parser state before every independent read. */
+    private void resetReadState() {
+        parts = null;
+        sharedStrings = new ArrayList<>();
+        cellXfs.clear();
+        fonts.clear();
+        fillColors.clear();
+        numFmts.clear();
+        resources = null;
+        imageSeq = 0;
+    }
+
+    /** Parses already bounded package parts. */
+    private SdmDocument readParts() throws IOException {
         SdmDocument sdm = new SdmDocument();
         this.resources = sdm.getResources();
         sharedStrings = parseSharedStrings(parts.get("xl/sharedStrings.xml"));
         parseStyles(parts.get("xl/styles.xml"));
 
-        List<String[]> sheets = parseWorkbookSheets(); // {name, targetPath}
+        List<String[]> sheets = parseWorkbookSheets();
         boolean multi = sheets.size() > 1;
-
-        // Pre-parse every worksheet up front so interactive mode can resolve
-        // cross-sheet references and detect which cells a formula reads.
         List<SheetModel> models = new ArrayList<>();
         for (int si = 0; si < sheets.size(); si++) {
             String name = sheets.get(si)[0];
@@ -123,9 +172,7 @@ public final class XlsxSdmReader {
                 models.add(m);
             }
         }
-
         InteractiveContext ctx = interactiveForms ? buildInteractiveContext(models) : null;
-
         for (SheetModel m : models) {
             Table table = buildTable(m, ctx);
             if (table == null) {
@@ -138,26 +185,11 @@ public final class XlsxSdmReader {
             }
             sdm.getChildren().add(table);
         }
-
         if (ctx != null) {
-            // The layout emits the fields (+ calculate scripts); the doc-level JS
-            // runtime and the AcroForm calculation order are applied on the final
-            // document after pagination (see Document.initFromXlsx).
             sdm.getAttributes().put("xlsx-doc-js", ExcelFormulaTranslator.runtimeLibrary());
             sdm.getAttributes().put("xlsx-calc-order", ctx.calcOrder);
         }
         return sdm;
-    }
-
-    /**
-     * Reads an {@code .xlsx} package from a stream.
-     *
-     * @param in the input stream
-     * @return the SDM document
-     * @throws IOException if the package cannot be read
-     */
-    public SdmDocument read(InputStream in) throws IOException {
-        return read(readAll(in));
     }
 
     // ------------------------------------------------------------------
@@ -1132,33 +1164,6 @@ public final class XlsxSdmReader {
             }
         }
         return null;
-    }
-
-    private Map<String, byte[]> unzip(byte[] bytes) throws IOException {
-        Map<String, byte[]> out = new HashMap<>();
-        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(bytes))) {
-            ZipEntry e;
-            byte[] buf = new byte[8192];
-            while ((e = zis.getNextEntry()) != null) {
-                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-                int n;
-                while ((n = zis.read(buf)) > 0) {
-                    bos.write(buf, 0, n);
-                }
-                out.put(e.getName(), bos.toByteArray());
-            }
-        }
-        return out;
-    }
-
-    private static byte[] readAll(InputStream in) throws IOException {
-        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = in.read(buf)) > 0) {
-            bos.write(buf, 0, n);
-        }
-        return bos.toByteArray();
     }
 
 }

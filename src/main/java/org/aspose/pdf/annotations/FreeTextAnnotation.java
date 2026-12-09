@@ -62,6 +62,17 @@ public class FreeTextAnnotation extends MarkupAnnotation {
     }
 
     /**
+     * Sets the background color of this free-text annotation.
+     * A fully transparent color removes the background color entry.
+     *
+     * @param color background color, or null for a transparent background
+     */
+    @Override
+    public void setColor(Color color) {
+        super.setColor(color != null && color.getAlpha() == 0 ? null : color);
+    }
+
+    /**
      * Returns the default appearance string (/DA entry).
      *
      * @return the default appearance string, or null if not set

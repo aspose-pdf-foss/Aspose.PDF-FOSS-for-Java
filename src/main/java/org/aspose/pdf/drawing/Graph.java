@@ -2,6 +2,7 @@ package org.aspose.pdf.drawing;
 
 import org.aspose.pdf.BaseParagraph;
 import org.aspose.pdf.BorderInfo;
+import org.aspose.pdf.text.TextFragment;
 
 import java.util.logging.Logger;
 
@@ -31,7 +32,7 @@ public class Graph extends BaseParagraph {
     private BorderInfo border;
     private GraphInfo graphInfo = new GraphInfo();
     private ShapeCollection shapes;
-    private String title;
+    private TextFragment title;
 
     /**
      * Creates a new graph canvas with the specified dimensions.
@@ -185,16 +186,16 @@ public class Graph extends BaseParagraph {
      *
      * @return the title, or {@code null} if not set
      */
-    public String getTitle() {
+    public TextFragment getTitle() {
         return title;
     }
 
     /**
      * Sets the title of this graph.
      *
-     * @param title the title text
+     * @param title the title fragment
      */
-    public void setTitle(String title) {
+    public void setTitle(TextFragment title) {
         this.title = title;
     }
 }

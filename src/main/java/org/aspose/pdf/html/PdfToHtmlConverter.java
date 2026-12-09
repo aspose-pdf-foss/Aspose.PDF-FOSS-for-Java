@@ -26,6 +26,17 @@ import java.util.logging.Logger;
 public class PdfToHtmlConverter {
 
     private static final Logger LOG = Logger.getLogger(PdfToHtmlConverter.class.getName());
+    private final java.nio.file.Path outputFile;
+    private int resourceCounter;
+    private String sharedCssUrl;
+
+    /** Creates a converter for HTML without an external file destination. */
+    public PdfToHtmlConverter() { this(null); }
+
+    /** Creates a converter for a file destination used by default resource saving.
+     * @param outputFile target HTML file, or null for a stream target
+     */
+    public PdfToHtmlConverter(java.nio.file.Path outputFile) { this.outputFile = outputFile; }
 
     /**
      * Converts the given PDF document to an HTML string.
@@ -37,51 +48,194 @@ public class PdfToHtmlConverter {
      */
     public String convert(Document document, HtmlSaveOptions options) throws IOException {
         if (options == null) options = new HtmlSaveOptions();
+        return convertPages(document, options, selectedPageNumbers(document, options));
+    }
+
+    /**
+     * Returns the requested source pages in output order, validating the 1-based indices.
+     *
+     * @param document source document
+     * @param options save options, or null for all pages
+     * @return a new array containing the selected page numbers
+     * @throws IOException if the page collection cannot be read
+     * @throws IllegalArgumentException if the list is empty, duplicated or out of range
+     */
+    public static int[] selectedPageNumbers(Document document, HtmlSaveOptions options) throws IOException {
+        if (document == null) throw new IllegalArgumentException("Document must not be null");
+        int count = document.getPages().getCount();
+        int[] specified = options == null ? null : options.getExplicitListOfSavedPages();
+        if (specified == null) {
+            int[] all = new int[count];
+            for (int i = 0; i < count; i++) all[i] = i + 1;
+            return all;
+        }
+        if (specified.length == 0) {
+            throw new IllegalArgumentException("Page numbers list: the list must contain at least one item!");
+        }
+        int[] pages = specified.clone();
+        Set<Integer> seen = new HashSet<>();
+        for (int page : pages) {
+            if (page <= 0) throw new IllegalArgumentException("Page numbers list: page number must be positive.");
+            if (!seen.add(page)) {
+                throw new IllegalArgumentException("Page numbers list: Page number (" + page + ") occures more than once.");
+            }
+            if (page > count) {
+                throw new IllegalArgumentException("Page numbers list: page number (" + page
+                        + ") is greater then the number of pages in the document (" + count + ").");
+            }
+        }
+        return pages;
+    }
+
+    /**
+     * Converts only the given 1-based source pages, in the supplied order.
+     *
+     * @param document source document
+     * @param options HTML options; null uses defaults
+     * @param pageNumbers source page numbers
+     * @return complete HTML containing the selected pages
+     * @throws IOException if page content cannot be read
+     */
+    public String convertPages(Document document, HtmlSaveOptions options, int[] pageNumbers) throws IOException {
+        return convertPages(document, options, pageNumbers, 1);
+    }
+
+    /** Converts selected pages for a numbered output HTML page.
+     * @param document source document
+     * @param options HTML options
+     * @param pageNumbers source page numbers
+     * @param htmlPageNumber one-based output page number
+     * @return complete HTML
+     * @throws IOException if conversion fails
+     */
+    public String convertPages(Document document, HtmlSaveOptions options, int[] pageNumbers,
+                               int htmlPageNumber) throws IOException {
+        if (document == null || pageNumbers == null) {
+            throw new IllegalArgumentException("Document and page numbers must not be null");
+        }
+        if (options == null) options = new HtmlSaveOptions();
 
         StringBuilder html = new StringBuilder(4096);
-        appendHtmlHead(html, options);
+        boolean bodyOnly = options.getHtmlMarkupGenerationMode()
+                == HtmlSaveOptions.HtmlMarkupGenerationModes.WriteOnlyBodyContent;
+        if (!bodyOnly) appendHtmlHead(html, options, htmlPageNumber);
 
         PageCollection pages = document.getPages();
-        for (int i = 1; i <= pages.getCount(); i++) {
+        // Read the preference without creating ViewerPreferences in documents
+        // which do not already have it (export must not mutate the catalog).
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary preferences =
+                document.getCatalog().getDictionary("ViewerPreferences");
+        boolean rightToLeft = preferences != null && "R2L".equals(preferences.getNameAsString("Direction"));
+        for (int i : pageNumbers) {
+            if (i < 1 || i > pages.getCount()) {
+                throw new IllegalArgumentException("Page number out of range: " + i);
+            }
             Page page = pages.get(i);
-            appendPageDiv(html, page, i, options);
+            appendPageDiv(html, page, i, htmlPageNumber, options, rightToLeft);
         }
 
-        html.append("</body>\n</html>\n");
+        if (!bodyOnly) html.append("</body>\n</html>\n");
         return html.toString();
     }
 
-    private void appendHtmlHead(StringBuilder html, HtmlSaveOptions options) {
+    private void appendHtmlHead(StringBuilder html, HtmlSaveOptions options, int htmlPageNumber) throws IOException {
         if (options.getDocumentType() == HtmlDocumentType.Xhtml) {
             html.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-            html.append("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" ");
-            html.append("\"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">\n");
+            html.append("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" ");
+            html.append("\"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\n");
+            html.append("<html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head>\n");
+            html.append("<meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\"/>\n");
         } else {
             html.append("<!DOCTYPE html>\n");
+            html.append("<html>\n<head>\n<meta charset=\"UTF-8\"/>\n");
         }
-        html.append("<html>\n<head>\n<meta charset=\"UTF-8\"/>\n");
-        html.append("<style>\n");
-        html.append("body { margin: 0; padding: 0; background: #e0e0e0; }\n");
-        html.append(".page { position: relative; margin: 20px auto; background: white; ");
-        html.append("overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.15); }\n");
+        StringBuilder css = new StringBuilder();
+        css.append("body { margin: 0; padding: 0; background: #e0e0e0; }\n");
+        css.append(cssSelector(options, "page")).append(" { position: relative; margin: 20px auto; background: white; ");
+        css.append("overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.15); }\n");
         // Text paints above images (watermarks, logos and photos sit behind the
         // glyphs, exactly as the PDF paints them) — z-index, not DOM order, so a
         // full-page watermark emitted last never covers the body copy.
-        html.append(".t { position: absolute; white-space: pre; z-index: 2; }\n");
-        html.append(".i { position: absolute; z-index: 1; }\n");
+        css.append(cssSelector(options, "t")).append(" { position: absolute; white-space: pre; z-index: 2; }\n");
+        css.append(cssSelector(options, "i")).append(" { position: absolute; z-index: 1; }\n");
         // Vector underlay: the page's path/fill/stroke/shading content rendered
         // to a raster, behind both images and text.
-        html.append(".v { position: absolute; left: 0; top: 0; z-index: 0; }\n");
+        css.append(cssSelector(options, "v")).append(" { position: absolute; left: 0; top: 0; z-index: 0; }\n");
         // Interactive form fields sit above everything; transparent chrome so
         // the vector underlay (the printed field boxes) stays the visual frame.
-        html.append(".f { position: absolute; z-index: 3; box-sizing: border-box; ");
-        html.append("background: transparent; border: none; padding: 0; margin: 0; ");
-        html.append("font: inherit; }\n");
-        html.append("</style>\n</head>\n<body>\n");
+        css.append(cssSelector(options, "f")).append(" { position: absolute; z-index: 3; box-sizing: border-box; ");
+        css.append("background: transparent; border: none; padding: 0; margin: 0; ");
+        css.append("font: inherit; }\n");
+        String externalUrl = saveCss(css.toString(), options, htmlPageNumber);
+        if (externalUrl != null) {
+            html.append("<link rel=\"stylesheet\" type=\"text/css\" href=\"")
+                    .append(escapeHtml(externalUrl)).append("\"/>\n");
+        } else {
+            html.append(options.getDocumentType() == HtmlDocumentType.Xhtml
+                    ? "<style type=\"text/css\">\n" : "<style>\n");
+            html.append(css).append("</style>\n");
+        }
+        String context = contextClasses(options);
+        html.append("</head>\n<body");
+        if (!context.isEmpty()) html.append(" class=\"").append(escapeHtml(context)).append('"');
+        html.append(">\n");
     }
 
-    private void appendPageDiv(StringBuilder html, Page page, int pageNum,
-                                HtmlSaveOptions options) throws IOException {
+    /** Saves CSS once per document or once per page, and returns its URL; null embeds it. */
+    private String saveCss(String css, HtmlSaveOptions options, int htmlPageNumber) throws IOException {
+        boolean splitCss = options.isSplitIntoPages() && options.isSplitCssIntoPages();
+        boolean splitShared = options.isSplitIntoPages() && !splitCss;
+        if (splitShared && htmlPageNumber > 1 && sharedCssUrl != null) return sharedCssUrl;
+        if (htmlPageNumber == 1) sharedCssUrl = null;
+        boolean externalByMode = options.getPartsEmbeddingMode() == HtmlSaveOptions.PartsEmbeddingModes.NoEmbedding;
+        HtmlSaveOptions.CssSavingStrategy saver = options.getCustomCssSavingStrategy();
+        HtmlSaveOptions.CssUrlMakingStrategy urlStrategy = options.getCustomStrategyOfCssUrlCreation();
+        if ((saver == null) != (urlStrategy == null)) {
+            throw new IllegalArgumentException("Inconsistent saving options detected: 'CustomStrategyOfCssUrlCreation' and 'CustomCssSavingStrategy' must be both set or both unset!");
+        }
+        if (!externalByMode && saver == null && urlStrategy == null) return null;
+        String cssName = splitCss ? "style" + htmlPageNumber + ".css" : "style.css";
+        String defaultUrl = outputFile == null ? cssName : outputResourceFolderName() + "/" + cssName;
+        String url = defaultUrl;
+        boolean urlCancelled = false;
+        if (urlStrategy != null) {
+            HtmlSaveOptions.CssUrlRequestInfo request = new HtmlSaveOptions.CssUrlRequestInfo();
+            String proposed = urlStrategy.invoke(request);
+            urlCancelled = request.isCustomProcessingCancelled();
+            if (!urlCancelled) {
+                if (proposed == null || proposed.trim().isEmpty()) throw new IOException("Custom CSS URL strategy returned an empty URL");
+                if (splitCss && !proposed.contains("{0}")) {
+                    throw new IllegalArgumentException("Inconsistent saving options detected: if 'SplitCssIntoPages' set as 'true' and 'CustomStrategyOfCssUrlCreation' set, then 'CustomStrategyOfCssUrlCreation()' must return formatting string like this one : 'SomeTargetLocation-page_{0}.css' that can be used with string.Format() method to generate URL for this or that page number!");
+                }
+                url = proposed.replace("{0}", splitCss ? Integer.toString(htmlPageNumber) : "");
+            }
+        }
+        if (urlCancelled && !externalByMode) return null;
+        if (saver != null && !urlCancelled) {
+            // Custom CSS may use the default resource folder; provide it before
+            // invoking user code without manufacturing placeholder resources.
+            if (outputFile != null) {
+                java.nio.file.Files.createDirectories(outputFile.toAbsolutePath().getParent().resolve(outputResourceFolderName()));
+            }
+            HtmlSaveOptions.CssSavingInfo info = new HtmlSaveOptions.CssSavingInfo();
+            info.setCssNumber(splitCss ? htmlPageNumber : 1);
+            info.setSupposedURL(url);
+            try (java.io.InputStream content = new java.io.ByteArrayInputStream(css.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+                info.setContentStream(content);
+                saver.invoke(info);
+            }
+        } else {
+            if (outputFile == null) throw new IOException("External CSS requires an HTML file destination or a custom CSS saving strategy");
+            java.nio.file.Path cssDir = outputFile.toAbsolutePath().getParent().resolve(outputResourceFolderName());
+            java.nio.file.Files.createDirectories(cssDir);
+            java.nio.file.Files.writeString(cssDir.resolve(cssName), css, java.nio.charset.StandardCharsets.UTF_8);
+        }
+        if (splitShared) sharedCssUrl = url;
+        return url;
+    }
+
+    private void appendPageDiv(StringBuilder html, Page page, int pageNum, int htmlPageNum,
+                                HtmlSaveOptions options, boolean rightToLeft) throws IOException {
         Rectangle box = page.getCropBox() != null ? page.getCropBox() : page.getMediaBox();
         if (box == null) box = new Rectangle(0, 0, 595, 842); // A4 fallback
         double w = box.getWidth() * options.getScale();
@@ -100,9 +254,28 @@ public class PdfToHtmlConverter {
         double dispW = swap ? h : w;
         double dispH = swap ? w : h;
 
-        html.append(String.format(
-            "<div class=\"page\" id=\"p%d\" style=\"width:%.0fpx;height:%.0fpx;\">\n",
-            pageNum, dispW, dispH));
+        String pageBase = bodyOnly(options)
+                ? "position:relative;margin:20px auto;background:white;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.15);" : "";
+        StringBuilder pageStyle = new StringBuilder(pageBase);
+        if (!options.isSplitIntoPages()) {
+            double margin = options.getAdditionalMarginWidthInPoints() * options.getScale();
+            if (options.isPagesFlowTypeDependsOnViewersScreenSize()) {
+                pageStyle.append("display:inline-block;vertical-align:top;");
+                pageStyle.append(String.format(Locale.US, "margin:%.2fpx;", margin > 0 ? margin : 20.0));
+            } else if (margin > 0) {
+                pageStyle.append(String.format(Locale.US, "margin:%.2fpx auto;", margin));
+            }
+        }
+        SaveOptions.BorderInfo border = options.getPageBorderIfAny();
+        if (border != null) {
+            appendBorder(pageStyle, "top", border.getTopStyleIfAny(), options.getScale());
+            appendBorder(pageStyle, "right", border.getRightStyleIfAny(), options.getScale());
+            appendBorder(pageStyle, "bottom", border.getBottomStyleIfAny(), options.getScale());
+            appendBorder(pageStyle, "left", border.getLeftStyleIfAny(), options.getScale());
+        }
+        html.append(String.format(Locale.US,
+            "<div class=\"%s\"%s id=\"p%d\" style=\"%swidth:%.0fpx;height:%.0fpx;\">\n",
+            escapeHtml(className(options, "page")), hasPrefix(options) ? " data-aspose-fixed-page=\"1\"" : "", pageNum, pageStyle, dispW, dispH));
 
         if (options.isFixedLayout()) {
             // Vector graphics first (DOM order matters little — .v carries
@@ -112,11 +285,11 @@ public class PdfToHtmlConverter {
             // which on a thousands-page document means hours and an OOM-sized
             // output string. -Dhtml.vectorUnderlayMaxPages overrides.
             int underlayCap = Integer.getInteger("html.vectorUnderlayMaxPages", 200);
-            if (options.isRasterizeVectorGraphics() && options.isEmbedImages()) {
+            if (options.isRasterizeVectorGraphics()) {
                 if (pageNum <= underlayCap) {
                     // Underlay is already rasterised in the DISPLAYED orientation
                     // (the renderer applies /Rotate), so it fills the .page box.
-                    appendVectorUnderlay(html, page, options, dispW, dispH);
+                    appendVectorUnderlay(html, page, pageNum, htmlPageNum, options, dispW, dispH);
                 } else if (pageNum == underlayCap + 1) {
                     LOG.warning("Vector underlay capped at " + underlayCap
                             + " pages — later pages omit vector graphics"
@@ -136,10 +309,12 @@ public class PdfToHtmlConverter {
             // and (b) stack the tables into a shrink-to-content column at the
             // top-left, collapsing the whole page into a narrow left strip. So in
             // this mode no <table> is emitted — the cell text positions itself.
+            List<UriLink> uriLinks = collectUriLinks(page);
             appendFixedLayoutContent(html, page, options, box,
-                    java.util.Collections.<Rectangle>emptyList());
+                    java.util.Collections.<Rectangle>emptyList(), uriLinks, rightToLeft);
             appendFormFields(html, page, options, box);
-            appendImages(html, page, options, box);
+            appendImages(html, page, pageNum, htmlPageNum, options, box);
+            appendUriLinks(html, uriLinks, options, box);
             if (wrap) {
                 html.append("  </div>\n");
             }
@@ -149,10 +324,76 @@ public class PdfToHtmlConverter {
             // avoid duplicates.
             List<Rectangle> tableRects = appendTables(html, page, options, box);
             appendReflowableContent(html, page, options, box, tableRects);
-            appendImages(html, page, options, box);
+            appendImages(html, page, pageNum, htmlPageNum, options, box);
         }
 
         html.append("</div>\n");
+    }
+
+    private static final class UriLink {
+        final String uri;
+        final Rectangle rect;
+        boolean hasText;
+        UriLink(String uri, Rectangle rect) { this.uri = uri; this.rect = rect; }
+    }
+
+    /** Collects visible URI link annotations from the original page. */
+    private List<UriLink> collectUriLinks(Page page) {
+        List<UriLink> links = new ArrayList<>();
+        org.aspose.pdf.annotations.AnnotationCollection annotations = page.getAnnotations();
+        for (int i = 1; i <= annotations.size(); i++) {
+            org.aspose.pdf.annotations.Annotation annotation = annotations.get(i);
+            if (!(annotation instanceof org.aspose.pdf.annotations.LinkAnnotation)
+                    || annotation.isInvisible() || annotation.isHidden()
+                    || annotation.isNoView() || annotation.isReadOnly()) continue;
+            try {
+                PdfAction action = ((org.aspose.pdf.annotations.LinkAnnotation) annotation).getAction();
+                if (!(action instanceof UriAction)) continue;
+                String uri = ((UriAction) action).getUri();
+                Rectangle rect = annotation.getRect();
+                if (!safeLinkUri(uri) || rect == null || rect.getWidth() <= 0 || rect.getHeight() <= 0) continue;
+                links.add(new UriLink(uri, rect));
+            } catch (IOException | RuntimeException e) {
+                LOG.fine("Could not project link annotation: " + e.getMessage());
+            }
+        }
+        return links;
+    }
+
+    /** Emits image-only links below the text and interactive-field layers. */
+    private void appendUriLinks(StringBuilder html, List<UriLink> links, HtmlSaveOptions options, Rectangle box) {
+        for (UriLink link : links) {
+            if (link.hasText) continue;
+            Rectangle rect = link.rect;
+            double scale = options.getScale();
+            double left = (rect.getLLX() - box.getLLX()) * scale;
+            double top = (box.getURY() - rect.getURY()) * scale;
+            html.append("  <a href=\"").append(escapeHtml(link.uri))
+                .append("\" aria-label=\"").append(escapeHtml(link.uri))
+                .append("\" style=\"position:absolute;z-index:1;")
+                .append(String.format(Locale.US, "left:%.1fpx;top:%.1fpx;width:%.1fpx;height:%.1fpx;",
+                        left, top, rect.getWidth() * scale, rect.getHeight() * scale))
+                .append("\"></a>\n");
+        }
+    }
+
+    /** Only navigational URI schemes should become browser-executable links. */
+    private static boolean safeLinkUri(String uri) {
+        if (uri == null || uri.isEmpty() || !uri.equals(uri.trim())) return false;
+        for (int i = 0; i < uri.length(); i++) {
+            if (Character.isISOControl(uri.charAt(i))) return false;
+        }
+        int colon = uri.indexOf(':');
+        if (colon < 0) return true;
+        int delimiter = uri.length();
+        for (char c : new char[] {'/', '?', '#'}) {
+            int at = uri.indexOf(c);
+            if (at >= 0 && at < delimiter) delimiter = at;
+        }
+        if (delimiter < colon) return true;
+        String scheme = uri.substring(0, colon).toLowerCase(Locale.ROOT);
+        return scheme.equals("http") || scheme.equals("https") || scheme.equals("mailto")
+                || scheme.equals("tel") || scheme.equals("ftp");
     }
 
     /**
@@ -239,7 +480,8 @@ public class PdfToHtmlConverter {
 
     private void appendFixedLayoutContent(StringBuilder html, Page page,
                                            HtmlSaveOptions options, Rectangle box,
-                                           List<Rectangle> tableRects) {
+                                           List<Rectangle> tableRects, List<UriLink> uriLinks,
+                                           boolean rightToLeft) {
         double scale = options.getScale();
         double pageH = box.getHeight();
 
@@ -257,31 +499,178 @@ public class PdfToHtmlConverter {
             return;
         }
 
+        PendingSpan pending = null;
         for (TextFragment tf : absorber.getTextFragments()) {
             if (insideAny(tableRects, tf.getPosition())) {
+                if (pending != null) pending.emit(html, scale, pageH, options, this);
+                pending = null;
                 continue;   // already rendered inside a <table>
             }
             if (tf.getTextState() != null
                     && type3NoUni.contains(tf.getTextState().getFontName())) {
+                if (pending != null) pending.emit(html, scale, pageH, options, this);
+                pending = null;
                 continue;   // non-extractable Type 3 — carried by the vector underlay
             }
             List<TextSegment> segments = tf.getSegments();
             if (segments == null || segments.isEmpty()) {
-                // Use fragment-level data
-                appendTextSpan(html, tf.getText(), tf.getPosition(), tf.getTextState(),
-                               scale, pageH, options);
+                pending = accumulateSpan(pending, tf.getText(), tf.getPosition(), tf.getRectangle(),
+                        tf.getTextState(), html, scale, pageH, options, uriLinks, box, rightToLeft);
                 continue;
             }
             for (TextSegment seg : segments) {
-                appendTextSpan(html, seg.getText(), seg.getPosition(), seg.getTextState(),
-                               scale, pageH, options);
+                pending = accumulateSpan(pending, seg.getText(), seg.getPosition(), seg.getRectangle(),
+                        seg.getTextState(), html, scale, pageH, options, uriLinks, box, rightToLeft);
             }
         }
+        if (pending != null) pending.emit(html, scale, pageH, options, this);
+    }
+
+    /** A positioned span waiting for a possible same-style continuation. */
+    private static final class PendingSpan {
+        final StringBuilder text;
+        Position position;
+        final TextState state;
+        final UriLink link;
+        Rectangle lastBounds;
+        boolean rtlNumeric;
+
+        PendingSpan(String text, Position position, Rectangle bounds, TextState state, UriLink link) {
+            this.text = new StringBuilder(text);
+            this.position = position;
+            this.lastBounds = bounds;
+            this.state = state;
+            this.link = link;
+        }
+
+        void emit(StringBuilder html, double scale, double pageH, HtmlSaveOptions options,
+                  PdfToHtmlConverter converter) {
+            if (link != null) html.append("  <a href=\"").append(escapeHtml(link.uri)).append("\">");
+            converter.appendTextSpan(html, text.toString(), position, state, scale, pageH, options, rtlNumeric);
+            if (link != null) html.append("</a>\n");
+        }
+    }
+
+    private PendingSpan accumulateSpan(PendingSpan pending, String text, Position position,
+                                       Rectangle bounds, TextState state, StringBuilder html,
+                                       double scale, double pageH, HtmlSaveOptions options,
+                                       List<UriLink> links, Rectangle box, boolean rightToLeft) {
+        UriLink link = linkForBounds(links, bounds, box);
+        if (rightToLeft && pending != null && pending.link == link
+                && canJoinRtlNumeric(pending, text, position, bounds, state)) {
+            pending.text.insert(0, text);
+            pending.position = position;
+            pending.lastBounds = bounds;
+            pending.rtlNumeric = true;
+            return pending;
+        }
+        if (pending != null && !pending.rtlNumeric && pending.link == link
+                && canJoinWord(pending, text, position, bounds, state)) {
+            pending.text.append(text);
+            pending.lastBounds = bounds;
+            return pending;
+        }
+        if (pending != null) pending.emit(html, scale, pageH, options, this);
+        if (text == null || text.trim().isEmpty() || position == null) return null;
+        if (link != null) link.hasText = true;
+        return new PendingSpan(text, position, bounds, state, link);
+    }
+
+    /**
+     * A PDF may paint the pieces of a number in an RTL line from right to
+     * left. Join only contiguous, same-style ASCII numeric/punctuation pieces;
+     * preserve the order within each piece and leave surrounding RTL text in
+     * its own positioned span. PDF 1.7 section 9.4 permits either paint order.
+     */
+    private static boolean canJoinRtlNumeric(PendingSpan previous, String text, Position position,
+                                             Rectangle bounds, TextState state) {
+        if (text == null || text.trim().isEmpty() || position == null || bounds == null
+                || previous.lastBounds == null || previous.position == null
+                || !numericPunctuation(previous.text) || !numericPunctuation(text)
+                || !containsAsciiDigit(previous.text, text)
+                || !sameTextState(previous.state, state)
+                || Math.abs(previous.position.getYIndent() - position.getYIndent()) > 0.1) return false;
+        Rectangle prior = previous.lastBounds;
+        if (bounds.getLLX() >= prior.getLLX() || bounds.getURX() >= prior.getURX()) return false;
+        double size = state != null && state.getFontSize() > 0 ? state.getFontSize() : 12;
+        double gap = prior.getLLX() - bounds.getURX();
+        return gap >= -Math.max(0.15, size * 0.03) && gap <= Math.max(0.25, size * 0.05);
+    }
+
+    private static boolean numericPunctuation(CharSequence value) {
+        if (value.length() == 0) return false;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (!(c >= '0' && c <= '9') && " ()[]{}-+.,:/%".indexOf(c) < 0) return false;
+        }
+        return true;
+    }
+
+    private static boolean containsAsciiDigit(CharSequence first, CharSequence second) {
+        for (CharSequence value : new CharSequence[] {first, second}) {
+            for (int i = 0; i < value.length(); i++) {
+                char c = value.charAt(i);
+                if (c >= '0' && c <= '9') return true;
+            }
+        }
+        return false;
+    }
+
+    /** Text extraction returns crop-relative bounds; annotations use page coordinates. */
+    private static UriLink linkForBounds(List<UriLink> links, Rectangle bounds, Rectangle box) {
+        if (bounds == null) return null;
+        double x = (bounds.getLLX() + bounds.getURX()) / 2 + box.getLLX();
+        double y = (bounds.getLLY() + bounds.getURY()) / 2 + box.getLLY();
+        for (UriLink link : links) {
+            Rectangle r = link.rect;
+            if (x >= r.getLLX() && x <= r.getURX() && y >= r.getLLY() && y <= r.getURY()) return link;
+        }
+        return null;
+    }
+
+    /**
+     * Rejoins a word divided by PDF text-show operators only when the source
+     * baselines, formatting and glyph bounds show a continuous run. Distinct
+     * columns, lines and style changes must retain independently positioned spans.
+     */
+    private static boolean canJoinWord(PendingSpan previous, String text, Position position,
+                                       Rectangle bounds, TextState state) {
+        if (text == null || text.isEmpty() || position == null || bounds == null
+                || previous.lastBounds == null || previous.position == null || previous.text.length() == 0) {
+            return false;
+        }
+        if (!Character.isLetterOrDigit(previous.text.codePointBefore(previous.text.length()))
+                || !Character.isLetterOrDigit(text.codePointAt(0))) return false;
+        if (Math.abs(previous.position.getYIndent() - position.getYIndent()) > 0.1) return false;
+        double gap = bounds.getLLX() - previous.lastBounds.getURX();
+        double size = state != null && state.getFontSize() > 0 ? state.getFontSize() : 12;
+        if (gap < -0.15 || gap > Math.max(0.25, size * 0.03)) return false;
+        return sameTextState(previous.state, state);
+    }
+
+    private static boolean sameTextState(TextState a, TextState b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        return Objects.equals(a.getFontName(), b.getFontName())
+                && Objects.equals(a.getForegroundColor(), b.getForegroundColor())
+                && Objects.equals(a.getBackgroundColor(), b.getBackgroundColor())
+                && Double.compare(a.getFontSize(), b.getFontSize()) == 0
+                && Double.compare(a.getHorizontalScaling(), b.getHorizontalScaling()) == 0
+                // Tiny spacing differences commonly result from PDF numeric
+                // rounding and are below this exporter's 0.1px coordinate precision.
+                && Math.abs(a.getCharacterSpacing() - b.getCharacterSpacing()) <= 0.01
+                && Math.abs(a.getWordSpacing() - b.getWordSpacing()) <= 0.01
+                && Double.compare(a.getTextRise(), b.getTextRise()) == 0
+                && a.getRenderingMode() == b.getRenderingMode()
+                && a.getFontStyle() == b.getFontStyle()
+                && a.isInvisible() == b.isInvisible()
+                && a.isUnderline() == b.isUnderline()
+                && a.isStrikeOut() == b.isStrikeOut();
     }
 
     private void appendTextSpan(StringBuilder html, String text, Position pos,
                                  TextState ts, double scale, double pageH,
-                                 HtmlSaveOptions options) {
+                                 HtmlSaveOptions options, boolean rtlNumeric) {
         if (text == null || text.trim().isEmpty()) return;
         if (pos == null) return;
 
@@ -298,6 +687,8 @@ public class PdfToHtmlConverter {
         double y = (pageH - pos.getYIndent()) * scale - fontSize * 0.8;
 
         StringBuilder style = new StringBuilder();
+        if (bodyOnly(options)) style.append("position:absolute;white-space:pre;z-index:2;");
+        if (rtlNumeric) style.append("direction:ltr;unicode-bidi:isolate;");
         style.append(String.format(Locale.US, "left:%.1fpx;top:%.1fpx;font-size:%.1fpx;", x, y, fontSize));
 
         if (ts != null) {
@@ -323,7 +714,7 @@ public class PdfToHtmlConverter {
             }
         }
 
-        html.append("  <span class=\"").append(options.getCssPrefix()).append("t\" style=\"")
+        html.append("  <span class=\"").append(escapeHtml(className(options, "t"))).append("\" style=\"")
             .append(style).append("\">")
             .append(escapeHtml(text))
             .append("</span>\n");
@@ -537,8 +928,9 @@ public class PdfToHtmlConverter {
         }
     }
 
-    private void appendVectorUnderlay(StringBuilder html, Page page,
-                                      HtmlSaveOptions options, double wPx, double hPx) {
+    private void appendVectorUnderlay(StringBuilder html, Page page, int pageNum, int htmlPageNum,
+                                      HtmlSaveOptions options, double wPx, double hPx) throws IOException {
+        String data;
         try {
             // The .i image layer carries rasters that ImagePlacementAbsorber
             // surfaces (images painted with Do). But a page can also paint
@@ -574,13 +966,16 @@ public class PdfToHtmlConverter {
             if (img == null || isBlank(img)) {
                 return;
             }
-            html.append(String.format(Locale.US,
-                "  <img class=\"v\" style=\"width:%.0fpx;height:%.0fpx;\" " +
-                "src=\"data:image/png;base64,%s\"/>\n",
-                wPx, hPx, imageToBase64(img)));
+            data = "data:image/png;base64," + imageToBase64(img);
         } catch (Exception e) {
             LOG.fine("Vector underlay render failed: " + e.getMessage());
+            return;
         }
+        String source = resourceUrl(data, pageNum, htmlPageNum, options);
+        html.append(String.format(Locale.US,
+                "  <img class=\"%s\"%s style=\"%swidth:%.0fpx;height:%.0fpx;\" src=\"%s\"/>\n",
+                escapeHtml(className(options, "v")), hasPrefix(options) ? " data-aspose-vector-underlay=\"1\"" : "",
+                bodyOnly(options) ? "position:absolute;left:0;top:0;z-index:0;" : "", wPx, hPx, escapeHtml(source)));
     }
 
     /** True when every sampled pixel is white or fully transparent. */
@@ -608,9 +1003,8 @@ public class PdfToHtmlConverter {
 
     // ── Images ──
 
-    private void appendImages(StringBuilder html, Page page,
-                               HtmlSaveOptions options, Rectangle box) {
-        if (!options.isEmbedImages()) return;
+    private void appendImages(StringBuilder html, Page page, int pageNum, int htmlPageNum,
+                               HtmlSaveOptions options, Rectangle box) throws IOException {
 
         double scale = options.getScale();
         double pageH = box.getHeight();
@@ -623,33 +1017,181 @@ public class PdfToHtmlConverter {
             return;
         }
 
-        for (ImagePlacement placement : imgAbsorber.getImagePlacements()) {
+        List<ImagePlacement> placements = imgAbsorber.getImagePlacements();
+        boolean mergeTiles = false;
+        if (options.isTryMergeAdjacentSameBackgroundImages()) {
+            try { mergeTiles = HtmlAdjacentImageMerger.safeImageOnlyPage(page, placements); }
+            catch (IOException | RuntimeException e) { LOG.fine("Image tiles cannot be safely merged: " + e.getMessage()); }
+        }
+        for (int index = 0; index < placements.size(); index++) {
+            ImagePlacement placement = placements.get(index);
             Rectangle rect = placement.getRectangle();
             if (rect == null) continue;
 
-            double x = (rect.getLLX() - box.getLLX()) * scale;
-            double y = (pageH - (rect.getURY() - box.getLLY())) * scale;
-            double w = rect.getWidth() * scale;
-            double h = rect.getHeight() * scale;
-
+            String data;
             try {
-                BufferedImage bimg = placement.getImage().toBufferedImage();
+                BufferedImage bimg = null;
+                if (mergeTiles) {
+                    int end = HtmlAdjacentImageMerger.runEnd(placements, index, box);
+                    if (end > index + 1) {
+                        HtmlAdjacentImageMerger.Merged merged = HtmlAdjacentImageMerger.merge(placements, index, end);
+                        if (merged != null) {
+                            bimg = merged.image;
+                            rect = merged.rectangle;
+                            index = end - 1;
+                        }
+                    }
+                }
+                if (bimg == null) bimg = placement.getImage().toBufferedImage();
                 if (bimg == null) continue;
                 // Cap the embedded raster at 2x its on-page CSS pixel size: the
                 // browser can never show more detail, and full-resolution scans
                 // (a 300-dpi A4 photo per page across hundreds of pages) blow
                 // the base64 output — and the heap — by an order of magnitude.
-                html.append(String.format(Locale.US,
-                    "  <img class=\"i\" style=\"left:%.0fpx;top:%.0fpx;width:%.0fpx;height:%.0fpx;\" " +
-                    "src=\"%s\"/>\n",
-                    x, y, w, h, HtmlImageEncoder.dataUri(bimg, w, h)));
+                data = HtmlImageEncoder.dataUri(bimg, rect.getWidth() * scale, rect.getHeight() * scale);
             } catch (Exception e) {
                 LOG.fine("Failed to convert image: " + e.getMessage());
+                continue;
             }
+            double x = (rect.getLLX() - box.getLLX()) * scale;
+            double y = (pageH - (rect.getURY() - box.getLLY())) * scale;
+            double w = rect.getWidth() * scale;
+            double h = rect.getHeight() * scale;
+            String source = resourceUrl(data, pageNum, htmlPageNum, options);
+            html.append(String.format(Locale.US,
+                    "  <img class=\"%s\" style=\"%sleft:%.0fpx;top:%.0fpx;width:%.0fpx;height:%.0fpx;\" src=\"%s\"/>\n",
+                    escapeHtml(className(options, "i")), bodyOnly(options) ? "position:absolute;z-index:1;" : "", x, y, w, h, escapeHtml(source)));
         }
     }
 
+    /** Delivers an encoded image to the custom saver or uses the regular fallback. */
+    private String resourceUrl(String data, int pageNum, int htmlPageNum, HtmlSaveOptions options) throws IOException {
+        HtmlSaveOptions.ResourceSavingStrategy strategy = options.getCustomResourceSavingStrategy();
+        if (strategy == null && options.isEmbedImages()) return data;
+        int comma = data.indexOf(',');
+        if (comma < 0) throw new IOException("Invalid encoded image resource");
+        String extension = data.startsWith("data:image/jpeg;") ? ".jpg" : ".png";
+        byte[] bytes = Base64.getDecoder().decode(data.substring(comma + 1));
+        String name = "img_p" + pageNum + "_" + (++resourceCounter) + extension;
+        if (strategy != null) {
+            HtmlSaveOptions.HtmlImageSavingInfo info = new HtmlSaveOptions.HtmlImageSavingInfo(bytes, name);
+            info.setPdfHostPageNumber(pageNum);
+            info.setHtmlHostPageNumber(htmlPageNum);
+            info.setImageType(".jpg".equals(extension) ? HtmlSaveOptions.HtmlImageType.Jpeg : HtmlSaveOptions.HtmlImageType.Png);
+            info.setParentType(HtmlSaveOptions.ImageParentTypes.HtmlPage);
+            String url = strategy.invoke(info);
+            if (!info.isCustomProcessingCancelled()) {
+                if (url == null || url.trim().isEmpty()) throw new IOException("Custom resource saving strategy returned an empty URL for " + name);
+                if (url.indexOf('\"') >= 0 || url.indexOf('\'') >= 0 || url.indexOf('\n') >= 0 || url.indexOf('\r') >= 0) {
+                    throw new IllegalArgumentException("Custom resource saving method returned resource path that contains char(s) forbidden in that context (('\"' or ''' or '\n' or '\r')).");
+                }
+                return url;
+            }
+        }
+        if (options.isEmbedImages()) return data;
+        if (outputFile == null) throw new IOException("Cancelled external resource requires a file destination: " + name);
+        String folderName = outputResourceFolderName();
+        java.nio.file.Path dir = outputFile.toAbsolutePath().getParent().resolve(folderName);
+        java.nio.file.Files.createDirectories(dir);
+        java.nio.file.Path resource = dir.resolve(name);
+        int suffix = 1;
+        while (true) {
+            try {
+                java.nio.file.Files.write(resource, bytes, java.nio.file.StandardOpenOption.CREATE_NEW);
+                break;
+            } catch (java.nio.file.FileAlreadyExistsException e) {
+                String base = name.substring(0, name.length() - extension.length());
+                resource = dir.resolve(base + "_" + suffix++ + extension);
+            }
+        }
+        return folderName + "/" + resource.getFileName();
+    }
+
+    private String outputResourceFolderName() {
+        String fileName = outputFile.getFileName().toString();
+        int dot = fileName.lastIndexOf('.');
+        return (dot > 0 ? fileName.substring(0, dot) : fileName) + "_files";
+    }
+
     // ── Utilities ──
+
+    private static boolean bodyOnly(HtmlSaveOptions options) {
+        return options.getHtmlMarkupGenerationMode() == HtmlSaveOptions.HtmlMarkupGenerationModes.WriteOnlyBodyContent;
+    }
+
+    /** Emits one outside border edge without changing the PDF content box. */
+    private static void appendBorder(StringBuilder css, String edge, SaveOptions.BorderPartStyle style, double scale) {
+        if (style == null) return;
+        if (style.getLineType() == SaveOptions.HtmlBorderLineType.None) {
+            css.append("border-").append(edge).append(":none;");
+            return;
+        }
+        java.awt.Color color = style.getColor();
+        css.append("border-").append(edge).append(':')
+                .append(String.format(Locale.US, "%.2fpx ", style.getWidthInPoints() * scale))
+                .append(style.getLineType().name().toLowerCase(Locale.ROOT)).append(' ');
+        if (color.getAlpha() == 255) {
+            css.append(String.format(Locale.US, "rgb(%d,%d,%d);", color.getRed(), color.getGreen(), color.getBlue()));
+        } else {
+            css.append(String.format(Locale.US, "rgba(%d,%d,%d,%.3f);", color.getRed(), color.getGreen(), color.getBlue(), color.getAlpha() / 255.0));
+        }
+    }
+
+    private static boolean hasPrefix(HtmlSaveOptions options) {
+        String prefix = options.getCssPrefix();
+        return prefix != null && !prefix.isEmpty();
+    }
+
+    /** Dot-prefixed tokens before the last one supply CSS ancestor classes. */
+    private static String className(HtmlSaveOptions options, String base) {
+        String prefix = options.getCssPrefix();
+        if (prefix == null || prefix.isEmpty()) return base;
+        StringBuilder classes = new StringBuilder();
+        String[] parts = prefix.trim().split("\\s+");
+        for (String part : parts) {
+            if (part.startsWith(".")) part = part.substring(1);
+            if (part.isEmpty()) continue;
+            if (classes.length() != 0) classes.append(' ');
+            classes.append(part);
+        }
+        if (classes.length() == 0) return base;
+        for (int i = 0; i < prefix.length(); i++) {
+            if (Character.isISOControl(prefix.charAt(i))) throw new IllegalArgumentException("CSS class prefix must not contain controls");
+        }
+        return classes.append(base).toString();
+    }
+
+    private static String contextClasses(HtmlSaveOptions options) {
+        String value = className(options, "");
+        int lastSpace = value.lastIndexOf(' ');
+        return lastSpace < 0 ? "" : value.substring(0, lastSpace);
+    }
+
+    private static String cssSelector(HtmlSaveOptions options, String base) {
+        String[] tokens = className(options, base).split(" ");
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < tokens.length; i++) {
+            if (i == tokens.length - 1 && i != 0) out.append(' ');
+            out.append('.').append(cssIdentifier(tokens[i]));
+        }
+        return out.toString();
+    }
+
+    /** Escapes arbitrary non-whitespace HTML class tokens as CSS identifiers. */
+    private static String cssIdentifier(String token) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < token.length();) {
+            int cp = token.codePointAt(i);
+            boolean digit = cp >= '0' && cp <= '9';
+            boolean safe = cp >= 'a' && cp <= 'z' || cp >= 'A' && cp <= 'Z'
+                    || cp == '_' || cp == '-'
+                    || digit && i > 0 && !(i == 1 && token.charAt(0) == '-');
+            if (safe) out.appendCodePoint(cp);
+            else out.append('\\').append(Integer.toHexString(cp)).append(' ');
+            i += Character.charCount(cp);
+        }
+        return out.toString();
+    }
 
     private static String imageToBase64(BufferedImage img) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
@@ -707,13 +1249,15 @@ public class PdfToHtmlConverter {
             double h = r.getHeight() * scale;
             String pos = String.format(Locale.US,
                     "left:%.1fpx;top:%.1fpx;width:%.1fpx;height:%.1fpx;", x, y, w, h);
+            if (bodyOnly(options)) pos = "position:absolute;z-index:3;box-sizing:border-box;background:transparent;border:none;padding:0;margin:0;font:inherit;" + pos;
             String name = info.getName() == null ? "" :
                     " name=\"" + escapeHtml(info.getName()) + "\"";
-            String ro = info.isReadOnly() ? " readonly" : "";
+            boolean xhtml = options.getDocumentType() == HtmlDocumentType.Xhtml;
+            String ro = info.isReadOnly() ? (xhtml ? " readonly=\"readonly\"" : " readonly") : "";
             switch (info.getKind()) {
                 case CHECKBOX:
                 case RADIO: {
-                    html.append("<input class=\"f\" type=\"")
+                    html.append("<input class=\"").append(escapeHtml(className(options, "f"))).append("\" type=\"")
                         .append(info.getKind() == org.aspose.pdf.sdm.FormField.Kind.RADIO
                                 ? "radio" : "checkbox")
                         .append('"').append(name);
@@ -721,20 +1265,20 @@ public class PdfToHtmlConverter {
                         html.append(" value=\"").append(escapeHtml(info.getExportValue())).append('"');
                     }
                     if (info.isChecked()) {
-                        html.append(" checked");
+                        html.append(xhtml ? " checked=\"checked\"" : " checked");
                     }
                     html.append(" style=\"").append(pos).append("\"/>\n");
                     break;
                 }
                 case COMBOBOX:
                 case LISTBOX: {
-                    html.append("<select class=\"f\"").append(name)
+                    html.append("<select class=\"").append(escapeHtml(className(options, "f"))).append('"').append(name)
                         .append(" style=\"").append(pos).append("\">\n");
                     for (String opt : info.getOptions()) {
                         String o = opt == null ? "" : opt;
                         html.append("<option");
                         if (o.equals(info.getValue())) {
-                            html.append(" selected");
+                            html.append(xhtml ? " selected=\"selected\"" : " selected");
                         }
                         html.append('>').append(escapeHtml(o)).append("</option>\n");
                     }
@@ -742,7 +1286,7 @@ public class PdfToHtmlConverter {
                     break;
                 }
                 case BUTTON: {
-                    html.append("<button class=\"f\" type=\"button\"").append(name)
+                    html.append("<button class=\"").append(escapeHtml(className(options, "f"))).append("\" type=\"button\"").append(name)
                         .append(" style=\"").append(pos).append("\">")
                         .append(escapeHtml(info.getValue() == null ? "" : info.getValue()))
                         .append("</button>\n");
@@ -750,12 +1294,12 @@ public class PdfToHtmlConverter {
                 }
                 default: { // TEXT / SIGNATURE
                     if (info.isMultiline()) {
-                        html.append("<textarea class=\"f\"").append(name).append(ro)
+                        html.append("<textarea class=\"").append(escapeHtml(className(options, "f"))).append('"').append(name).append(ro)
                             .append(" style=\"").append(pos).append("\">")
                             .append(escapeHtml(info.getValue() == null ? "" : info.getValue()))
                             .append("</textarea>\n");
                     } else {
-                        html.append("<input class=\"f\" type=\"text\"").append(name).append(ro);
+                        html.append("<input class=\"").append(escapeHtml(className(options, "f"))).append("\" type=\"text\"").append(name).append(ro);
                         if (info.getValue() != null) {
                             html.append(" value=\"").append(escapeHtml(info.getValue())).append('"');
                         }

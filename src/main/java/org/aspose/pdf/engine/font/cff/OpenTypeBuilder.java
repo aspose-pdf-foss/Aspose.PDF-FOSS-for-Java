@@ -62,12 +62,13 @@ public final class OpenTypeBuilder {
         tables.put("CFF ", in.cff.cffBytes);
         tables.put("OS/2", buildOS2(in));
         tables.put("cmap", buildCmap(in.unicodeToGid));
-        tables.put("head", buildHead());
+        int unitsPerEm = unitsPerEm(in.cff);
+        tables.put("head", buildHead(unitsPerEm));
         tables.put("hhea", buildHhea(in));
-        tables.put("hmtx", buildHmtx(in.advanceWidths));
+        tables.put("hmtx", buildHmtx(in.advanceWidths, unitsPerEm));
         tables.put("maxp", buildMaxp(in.cff.numGlyphs));
         tables.put("name", buildName(in.displayName, in.psName));
-        tables.put("post", buildPost());
+        tables.put("post", buildPost(unitsPerEm));
 
         // OpenType requires the table directory sorted alphabetically by tag.
         String[] tags = tables.keySet().toArray(new String[0]);
@@ -121,20 +122,25 @@ public final class OpenTypeBuilder {
     //  Individual tables
     // ────────────────────────────────────────────────────────────────────────
 
-    private static byte[] buildHead() throws IOException {
+    private static int unitsPerEm(CFFParser cff) {
+        long units = Math.round(1.0 / cff.fontMatrixScale);
+        return units >= 16 && units <= 16384 ? (int) units : UNITS_PER_EM;
+    }
+
+    private static byte[] buildHead(int unitsPerEm) throws IOException {
         ByteArrayOutputStream b = new ByteArrayOutputStream();
         writeFixed(b, 1, 0);                    // version 1.0
         writeFixed(b, 1, 0);                    // fontRevision 1.0
         writeU32(b, 0);                          // checkSumAdjustment (patched later? — Java tolerates 0)
         writeU32(b, 0x5F0F3CF5);                 // magic number
         writeU16(b, 0x000B);                     // flags (baseline at y=0, lsb at x=0, instr may depend on point size)
-        writeU16(b, UNITS_PER_EM);
+        writeU16(b, unitsPerEm);
         writeI64(b, 0);                           // created
         writeI64(b, 0);                           // modified
-        writeI16(b, -200);                        // xMin (rough)
-        writeI16(b, -200);                        // yMin
-        writeI16(b, 1100);                        // xMax
-        writeI16(b, 1100);                        // yMax
+        writeI16(b, scaleMetric(-200, unitsPerEm)); // xMin (rough)
+        writeI16(b, scaleMetric(-200, unitsPerEm)); // yMin
+        writeI16(b, scaleMetric(1100, unitsPerEm)); // xMax
+        writeI16(b, scaleMetric(1100, unitsPerEm)); // yMax
         writeU16(b, 0);                           // macStyle
         writeU16(b, 8);                           // lowestRecPPEM
         writeI16(b, 2);                           // fontDirectionHint (deprecated, set to 2)
@@ -145,18 +151,20 @@ public final class OpenTypeBuilder {
 
     private static byte[] buildHhea(Inputs in) throws IOException {
         int numGlyphs = in.cff.numGlyphs;
+        int unitsPerEm = unitsPerEm(in.cff);
         ByteArrayOutputStream b = new ByteArrayOutputStream();
         writeFixed(b, 1, 0);
-        writeI16(b, 800);                         // ascender
-        writeI16(b, -200);                        // descender
-        writeI16(b, 100);                         // lineGap
+        writeI16(b, scaleMetric(800, unitsPerEm)); // ascender
+        writeI16(b, scaleMetric(-200, unitsPerEm)); // descender
+        writeI16(b, scaleMetric(100, unitsPerEm)); // lineGap
         // advanceWidthMax
         int maxAdv = 1000;
         for (int w : in.advanceWidths) if (w > maxAdv) maxAdv = w;
-        writeU16(b, maxAdv);
+        maxAdv = scaleMetric(maxAdv, unitsPerEm);
+        writeU16(b, Math.min(65535, maxAdv));
         writeI16(b, 0);                           // minLeftSideBearing
         writeI16(b, 0);                           // minRightSideBearing
-        writeI16(b, maxAdv);                      // xMaxExtent
+        writeI16(b, Math.min(32767, maxAdv));     // xMaxExtent
         writeI16(b, 1);                           // caretSlopeRise
         writeI16(b, 0);                           // caretSlopeRun
         writeI16(b, 0);                           // caretOffset
@@ -166,13 +174,18 @@ public final class OpenTypeBuilder {
         return b.toByteArray();
     }
 
-    private static byte[] buildHmtx(int[] widths) throws IOException {
+    private static byte[] buildHmtx(int[] widths, int unitsPerEm) throws IOException {
         ByteArrayOutputStream b = new ByteArrayOutputStream();
         for (int w : widths) {
-            writeU16(b, Math.max(0, Math.min(0xFFFF, w)));
+            int scaled = (int) Math.round(w * (unitsPerEm / 1000.0));
+            writeU16(b, Math.max(0, Math.min(0xFFFF, scaled)));
             writeI16(b, 0);                       // lsb
         }
         return b.toByteArray();
+    }
+
+    private static int scaleMetric(int value, int unitsPerEm) {
+        return (int) Math.round(value * (unitsPerEm / 1000.0));
     }
 
     private static byte[] buildMaxp(int numGlyphs) throws IOException {
@@ -223,6 +236,7 @@ public final class OpenTypeBuilder {
     }
 
     private static byte[] buildOS2(Inputs in) throws IOException {
+        int unitsPerEm = unitsPerEm(in.cff);
         int avg = 0;
         if (in.advanceWidths.length > 0) {
             long sum = 0;
@@ -231,20 +245,20 @@ public final class OpenTypeBuilder {
         }
         ByteArrayOutputStream b = new ByteArrayOutputStream();
         writeU16(b, 4);                            // version 4
-        writeI16(b, avg);                          // xAvgCharWidth
+        writeI16(b, scaleMetric(avg, unitsPerEm)); // xAvgCharWidth
         writeU16(b, 400);                          // usWeightClass = normal
         writeU16(b, 5);                            // usWidthClass = medium
         writeU16(b, 0);                            // fsType
-        writeI16(b, 650);                          // ySubscriptXSize
-        writeI16(b, 700);                          // ySubscriptYSize
+        writeI16(b, scaleMetric(650, unitsPerEm)); // ySubscriptXSize
+        writeI16(b, scaleMetric(700, unitsPerEm)); // ySubscriptYSize
         writeI16(b, 0);                            // ySubscriptXOffset
-        writeI16(b, 140);                          // ySubscriptYOffset
-        writeI16(b, 650);                          // ySuperscriptXSize
-        writeI16(b, 700);                          // ySuperscriptYSize
+        writeI16(b, scaleMetric(140, unitsPerEm)); // ySubscriptYOffset
+        writeI16(b, scaleMetric(650, unitsPerEm)); // ySuperscriptXSize
+        writeI16(b, scaleMetric(700, unitsPerEm)); // ySuperscriptYSize
         writeI16(b, 0);                            // ySuperscriptXOffset
-        writeI16(b, 480);                          // ySuperscriptYOffset
-        writeI16(b, 50);                           // yStrikeoutSize
-        writeI16(b, 260);                          // yStrikeoutPosition
+        writeI16(b, scaleMetric(480, unitsPerEm)); // ySuperscriptYOffset
+        writeI16(b, scaleMetric(50, unitsPerEm));  // yStrikeoutSize
+        writeI16(b, scaleMetric(260, unitsPerEm)); // yStrikeoutPosition
         writeI16(b, 0);                            // sFamilyClass
         for (int i = 0; i < 10; i++) b.write(0);   // panose
         writeU32(b, 0);                            // ulUnicodeRange1 (Basic Latin)
@@ -253,27 +267,27 @@ public final class OpenTypeBuilder {
         writeU16(b, 0);                            // fsSelection
         writeU16(b, 0x20);                         // usFirstCharIndex
         writeU16(b, 0xFFFD);                       // usLastCharIndex
-        writeI16(b, 800);                          // sTypoAscender
-        writeI16(b, -200);                         // sTypoDescender
-        writeI16(b, 100);                          // sTypoLineGap
-        writeU16(b, 1000);                         // usWinAscent
-        writeU16(b, 300);                          // usWinDescent
+        writeI16(b, scaleMetric(800, unitsPerEm));  // sTypoAscender
+        writeI16(b, scaleMetric(-200, unitsPerEm)); // sTypoDescender
+        writeI16(b, scaleMetric(100, unitsPerEm));  // sTypoLineGap
+        writeU16(b, scaleMetric(1000, unitsPerEm)); // usWinAscent
+        writeU16(b, scaleMetric(300, unitsPerEm));  // usWinDescent
         writeU32(b, 1);                            // ulCodePageRange1 (Latin 1)
         writeU32(b, 0);                            // ulCodePageRange2
-        writeI16(b, 500);                          // sxHeight
-        writeI16(b, 700);                          // sCapHeight
+        writeI16(b, scaleMetric(500, unitsPerEm)); // sxHeight
+        writeI16(b, scaleMetric(700, unitsPerEm)); // sCapHeight
         writeU16(b, 0);                            // usDefaultChar
         writeU16(b, 0x20);                         // usBreakChar
         writeU16(b, 0);                            // usMaxContext
         return b.toByteArray();
     }
 
-    private static byte[] buildPost() throws IOException {
+    private static byte[] buildPost(int unitsPerEm) throws IOException {
         ByteArrayOutputStream b = new ByteArrayOutputStream();
         writeFixed(b, 3, 0);                       // version 3.0 — no glyph names (CFF has them)
         writeFixed(b, 0, 0);                       // italicAngle
-        writeI16(b, -100);                         // underlinePosition
-        writeI16(b, 50);                           // underlineThickness
+        writeI16(b, scaleMetric(-100, unitsPerEm)); // underlinePosition
+        writeI16(b, scaleMetric(50, unitsPerEm));   // underlineThickness
         writeU32(b, 0);                            // isFixedPitch
         writeU32(b, 0);                            // minMemType42
         writeU32(b, 0);                            // maxMemType42

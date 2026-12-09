@@ -158,6 +158,21 @@ public class OutlineCollection implements Iterable<OutlineItemCollection> {
         rebuildLinks();
     }
 
+    boolean removeItem(PdfDictionary target) {
+        ensureLoaded();
+        java.util.Set<PdfDictionary> visited = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (int i = 0; i < items.size(); i++) {
+            OutlineItemCollection item = items.get(i);
+            if (item.getPdfDictionary() == target) {
+                items.remove(i);
+                rebuildLinks();
+                return true;
+            }
+            if (item.removeDescendant(target, visited)) return true;
+        }
+        return false;
+    }
+
     /**
      * Removes all bookmarks.
      */

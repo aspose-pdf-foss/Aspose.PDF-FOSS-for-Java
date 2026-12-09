@@ -14,6 +14,49 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 public class ImagePlacementAbsorberTest {
 
+    @Test
+    public void testNestedFormTransformRepeatedUseAndCycle() throws IOException {
+        PdfStream image = new PdfStream();
+        image.set(PdfName.of("Subtype"), PdfName.of("Image"));
+        image.set(PdfName.of("Width"), PdfInteger.valueOf(120));
+        image.set(PdfName.of("Height"), PdfInteger.valueOf(80));
+
+        PdfStream form = new PdfStream("q 30 0 0 40 0 0 cm /Im Do Q /Self Do".getBytes());
+        form.set(PdfName.of("Subtype"), PdfName.of("Form"));
+        form.set(PdfName.of("Matrix"), new Matrix(1, 0, 0, 1, 5, 7).toPdfArray());
+        PdfDictionary formObjects = new PdfDictionary();
+        formObjects.set(PdfName.of("Im"), image);
+        formObjects.set(PdfName.of("Self"), form);
+        PdfDictionary formResources = new PdfDictionary();
+        formResources.set(PdfName.of("XObject"), formObjects);
+        form.set(PdfName.of("Resources"), formResources);
+
+        PdfDictionary objects = new PdfDictionary();
+        objects.set(PdfName.of("Fm"), form);
+        PdfDictionary resources = new PdfDictionary();
+        resources.set(PdfName.of("XObject"), objects);
+        PdfDictionary pageDict = new PdfDictionary();
+        pageDict.set(PdfName.TYPE, PdfName.PAGE);
+        pageDict.set(PdfName.MEDIABOX, new Rectangle(0, 0, 595, 842).toPdfArray());
+        pageDict.set(PdfName.RESOURCES, resources);
+        pageDict.set(PdfName.CONTENTS, new PdfStream(
+                "q 2 0 0 2 10 20 cm /Fm Do Q q 1 0 0 1 100 0 cm /Fm Do Q".getBytes()));
+
+        ImagePlacementAbsorber absorber = new ImagePlacementAbsorber();
+        new Page(pageDict, null).accept(absorber);
+        assertEquals(2, absorber.getImagePlacements().size());
+        Rectangle first = absorber.getImagePlacements().get(0).getRectangle();
+        assertEquals(20, first.getLLX(), 0.001);
+        assertEquals(34, first.getLLY(), 0.001);
+        assertEquals(80, first.getURX(), 0.001);
+        assertEquals(114, first.getURY(), 0.001);
+        Rectangle second = absorber.getImagePlacements().get(1).getRectangle();
+        assertEquals(105, second.getLLX(), 0.001);
+        assertEquals(7, second.getLLY(), 0.001);
+        assertEquals(135, second.getURX(), 0.001);
+        assertEquals(47, second.getURY(), 0.001);
+    }
+
     /**
      * Creates a page with an image XObject and a content stream that references it.
      */

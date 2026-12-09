@@ -102,4 +102,82 @@ public class PageColorTypeTest {
             assertEquals(ColorType.Rgb, page.getColorType());
         }
     }
+
+    @Test
+    public void grayImageWithWhitePrefixAndLaterMidtoneIsGrayscale() throws Exception {
+        try (Document document = new Document()) {
+            Page page = document.getPages().add();
+            byte[] pixels = new byte[16384];
+            java.util.Arrays.fill(pixels, (byte) 255);
+            pixels[12000] = (byte) 127;
+            org.aspose.pdf.engine.pdfobjects.PdfStream image =
+                    new org.aspose.pdf.engine.pdfobjects.PdfStream(pixels);
+            image.set("Subtype", org.aspose.pdf.engine.pdfobjects.PdfName.of("Image"));
+            image.set("ColorSpace", org.aspose.pdf.engine.pdfobjects.PdfName.of("DeviceGray"));
+            image.set("BitsPerComponent", org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(8));
+            org.aspose.pdf.engine.pdfobjects.PdfDictionary xobjects =
+                    new org.aspose.pdf.engine.pdfobjects.PdfDictionary();
+            xobjects.set("Im0", image);
+            page.getResources().getPdfDictionary().set("XObject", xobjects);
+            page.getContents().add(new org.aspose.pdf.operators.Do("Im0"));
+            assertEquals(ColorType.Grayscale, page.getColorType());
+        }
+    }
+
+    @Test
+    public void packedTwoBitImageWithBlackAndWhiteSamplesIsBlackAndWhite() throws Exception {
+        try (Document document = new Document()) {
+            Page page = document.getPages().add();
+            org.aspose.pdf.engine.pdfobjects.PdfStream image =
+                    new org.aspose.pdf.engine.pdfobjects.PdfStream(new byte[]{0x33});
+            image.set("Subtype", org.aspose.pdf.engine.pdfobjects.PdfName.of("Image"));
+            image.set("ColorSpace", org.aspose.pdf.engine.pdfobjects.PdfName.of("DeviceGray"));
+            image.set("BitsPerComponent", org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(2));
+            image.set("Width", org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(4));
+            org.aspose.pdf.engine.pdfobjects.PdfDictionary xobjects =
+                    new org.aspose.pdf.engine.pdfobjects.PdfDictionary();
+            xobjects.set("Im0", image);
+            page.getResources().getPdfDictionary().set("XObject", xobjects);
+            page.getContents().add(new org.aspose.pdf.operators.Do("Im0"));
+            assertEquals(ColorType.BlackAndWhite, page.getColorType());
+        }
+    }
+
+    @Test
+    public void nestedFormUsesItsOwnResourcesAndHandlesCycles() throws Exception {
+        try (Document document = new Document()) {
+            Page page = document.getPages().add();
+            org.aspose.pdf.engine.pdfobjects.PdfStream image =
+                    new org.aspose.pdf.engine.pdfobjects.PdfStream(new byte[]{127});
+            image.set("Subtype", org.aspose.pdf.engine.pdfobjects.PdfName.of("Image"));
+            image.set("ColorSpace", org.aspose.pdf.engine.pdfobjects.PdfName.of("DeviceGray"));
+            image.set("BitsPerComponent", org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(8));
+            org.aspose.pdf.engine.pdfobjects.PdfStream form = new org.aspose.pdf.engine.pdfobjects.PdfStream(
+                    "/Self Do /Inner Do".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            form.set("Subtype", org.aspose.pdf.engine.pdfobjects.PdfName.of("Form"));
+            org.aspose.pdf.engine.pdfobjects.PdfDictionary nested = new org.aspose.pdf.engine.pdfobjects.PdfDictionary();
+            nested.set("Self", form);
+            nested.set("Inner", image);
+            org.aspose.pdf.engine.pdfobjects.PdfDictionary resources = new org.aspose.pdf.engine.pdfobjects.PdfDictionary();
+            resources.set("XObject", nested);
+            form.set("Resources", resources);
+            org.aspose.pdf.engine.pdfobjects.PdfDictionary root = new org.aspose.pdf.engine.pdfobjects.PdfDictionary();
+            root.set("Outer", form);
+            page.getResources().getPdfDictionary().set("XObject", root);
+            page.getContents().add(new org.aspose.pdf.operators.Do("Outer"));
+            assertEquals(ColorType.Grayscale, page.getColorType());
+        }
+    }
+
+    @Test
+    public void genericScnOperatorWithChromaticComponentsIsRgb() throws Exception {
+        try (Document document = new Document()) {
+            Page page = document.getPages().add();
+            page.getContents().add(new org.aspose.pdf.Operator("SCN", java.util.Arrays.asList(
+                    new org.aspose.pdf.engine.pdfobjects.PdfFloat(.1),
+                    new org.aspose.pdf.engine.pdfobjects.PdfFloat(.2),
+                    new org.aspose.pdf.engine.pdfobjects.PdfFloat(.3))));
+            assertEquals(ColorType.Rgb, page.getColorType());
+        }
+    }
 }

@@ -92,6 +92,22 @@ public class Form implements AutoCloseable {
         this.pendingOutputStream = outputStream;
     }
 
+    /** Creates a form from a file and saves to a caller-owned stream.
+     * @param inputFile source PDF path
+     * @param outputStream output destination */
+    public Form(String inputFile, OutputStream outputStream) {
+        bindPdf(inputFile);
+        this.pendingOutputStream = outputStream;
+    }
+
+    /** Creates a form from a stream and saves to a file.
+     * @param inputStream source PDF stream
+     * @param outputFile output destination */
+    public Form(InputStream inputStream, String outputFile) {
+        bindPdf(inputStream);
+        this.pendingOutputFile = outputFile;
+    }
+
     /**
      * Creates a new facade {@code Form} instance bound to an existing document.
      *
@@ -189,6 +205,21 @@ public class Form implements AutoCloseable {
     }
 
     /**
+     * Resolves a field's full name from its full or unambiguous short name.
+     * @param fieldName field name to resolve
+     * @return full name, or null if there is no unique match
+     */
+    public String getFullFieldName(String fieldName) {
+        if (fieldName == null || fieldName.isEmpty()) return null;
+        org.aspose.pdf.forms.Form form = requireBoundForm();
+        if (form == null) return null;
+        Field field = form.get(fieldName);
+        if (field == null) field = findUniqueFieldByPartialName(form, fieldName);
+        if (field == null && fieldName.indexOf('.') < 0) field = findUniqueFieldByShortName(form, fieldName);
+        return field != null ? field.getFullName() : null;
+    }
+
+    /**
      * Fills a form field with the specified value.
      *
      * @param fieldName the full name of the field
@@ -202,7 +233,17 @@ public class Form implements AutoCloseable {
                 return false;
             }
             Field field = form.get(fieldName);
+            if (field == null && fieldName != null && fieldName.indexOf('.') < 0) {
+                field = findUniqueFieldByShortName(form, fieldName);
+            }
             if (field == null) {
+                // Dynamic XFA forms may have a datasets value without an AcroForm widget.
+                // Only update an existing node so an unknown name is still rejected.
+                org.aspose.pdf.forms.xfa.XfaForm xfa = form.getXFA();
+                if (xfa != null && xfa.get(fieldName) != null) {
+                    xfa.set(fieldName, value);
+                    return true;
+                }
                 LOG.warning("Field not found: " + fieldName);
                 return false;
             }
@@ -220,12 +261,176 @@ public class Form implements AutoCloseable {
                 return false;
             }
             field.setValue(value);
+            // Hybrid XFA forms carry both widget values and a datasets packet.
+            // Update an existing data node as well, without creating arbitrary
+            // XFA paths for fields that have no matching binding.
+            org.aspose.pdf.forms.xfa.XfaForm xfa = form.getXFA();
+            if (xfa != null && xfa.get(fieldName) != null) {
+                xfa.set(fieldName, value);
+            }
             LOG.fine("Set field '" + fieldName + "' to '" + value + "'");
             return true;
         } catch (Exception e) {
             LOG.log(Level.WARNING, "Failed to fill field: " + fieldName, e);
             return false;
         }
+    }
+
+    /**
+     * Replaces the appearance of all widgets of a field with an image.
+     *
+     * @param fieldName full field name, or an unambiguous short name
+     * @param imageFile image file supported by ImageIO
+     * @return true if at least one widget was filled
+     */
+    public boolean fillImageField(String fieldName, String imageFile) {
+        if (imageFile == null || imageFile.isEmpty()) return false;
+        try (InputStream in = java.nio.file.Files.newInputStream(java.nio.file.Paths.get(imageFile))) {
+            return fillImageField(fieldName, in);
+        } catch (IOException | java.nio.file.InvalidPathException ex) {
+            LOG.log(Level.WARNING, "Failed to read image for field " + fieldName, ex);
+            return false;
+        }
+    }
+
+    /**
+     * Replaces the appearance of all widgets of a field with an image.
+     * The caller retains ownership of the input stream.
+     *
+     * @param fieldName full field name, or an unambiguous short name
+     * @param imageStream image bytes
+     * @return true if at least one widget was filled
+     */
+    public boolean fillImageField(String fieldName, InputStream imageStream) {
+        if (fieldName == null || fieldName.isEmpty() || imageStream == null) return false;
+        try {
+            org.aspose.pdf.forms.Form form = requireBoundForm();
+            if (form == null) return false;
+            Field selected = form.get(fieldName);
+            if (selected == null && fieldName.indexOf('.') < 0) selected = findUniqueFieldByShortName(form, fieldName);
+            if (selected == null) return false;
+
+            java.util.List<PdfDictionary> widgets = new java.util.ArrayList<>();
+            java.util.Set<PdfDictionary> visited = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            for (Field field : form.getFields()) {
+                if (selected.getFullName().equals(field.getFullName())) {
+                    collectImageWidgets(field.getPdfDictionary(), widgets, visited);
+                }
+            }
+            if (widgets.isEmpty()) return false;
+            org.aspose.pdf.engine.pdfobjects.PdfStream image = org.aspose.pdf.XImage.createImageStream(imageStream.readAllBytes());
+            int imageWidth = image.getInt("Width", 0), imageHeight = image.getInt("Height", 0);
+            if (imageWidth <= 0 || imageHeight <= 0) return false;
+            PdfBase mask = image.get("SMask");
+            if (mask instanceof org.aspose.pdf.engine.pdfobjects.PdfStream) {
+                image.set(PdfName.of("SMask"), document.registerImportedObject(mask));
+            }
+            PdfObjectReference imageRef = document.registerImportedObject(image);
+            for (PdfDictionary widget : widgets) {
+                PdfArray rect = widget.getArray("Rect");
+                double width = Math.abs(rect.getFloat(2, 0) - rect.getFloat(0, 0));
+                double height = Math.abs(rect.getFloat(3, 0) - rect.getFloat(1, 0));
+                double scale = Math.min(width / imageWidth, height / imageHeight);
+                double w = imageWidth * scale, h = imageHeight * scale;
+                String content = String.format(java.util.Locale.ROOT, "q %.5f 0 0 %.5f %.5f %.5f cm /Im0 Do Q\n",
+                        w, h, (width - w) / 2, (height - h) / 2);
+                // ISO 32000-1 12.5.5: a normal appearance is a Form XObject
+                // in widget-local coordinates, with the image in its resources.
+                org.aspose.pdf.engine.pdfobjects.PdfStream appearance = new org.aspose.pdf.engine.pdfobjects.PdfStream();
+                appearance.setDecodedData(content.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                appearance.set(PdfName.TYPE, PdfName.of("XObject"));
+                appearance.set(PdfName.SUBTYPE, PdfName.of("Form"));
+                PdfArray bbox = new PdfArray();
+                bbox.add(new org.aspose.pdf.engine.pdfobjects.PdfFloat(0));
+                bbox.add(new org.aspose.pdf.engine.pdfobjects.PdfFloat(0));
+                bbox.add(new org.aspose.pdf.engine.pdfobjects.PdfFloat(width));
+                bbox.add(new org.aspose.pdf.engine.pdfobjects.PdfFloat(height));
+                appearance.set(PdfName.BBOX, bbox);
+                PdfDictionary xobjects = new PdfDictionary();
+                xobjects.set(PdfName.of("Im0"), imageRef);
+                PdfDictionary resources = new PdfDictionary();
+                resources.set(PdfName.of("XObject"), xobjects);
+                appearance.set(PdfName.RESOURCES, resources);
+                PdfDictionary ap = new PdfDictionary();
+                ap.set(PdfName.of("N"), document.registerImportedObject(appearance));
+                widget.set(PdfName.of("AP"), ap);
+            }
+            return true;
+        } catch (IOException | RuntimeException ex) {
+            LOG.log(Level.WARNING, "Failed to fill field with image: " + fieldName, ex);
+            return false;
+        }
+    }
+
+    private static void collectImageWidgets(PdfDictionary dict, java.util.List<PdfDictionary> widgets,
+                                            java.util.Set<PdfDictionary> visited) throws IOException {
+        if (!visited.add(dict)) return;
+        PdfArray rect = dict.getArray("Rect");
+        if (rect != null && rect.size() == 4 && rect.getFloat(0, 0) != rect.getFloat(2, 0)
+                && rect.getFloat(1, 0) != rect.getFloat(3, 0)) widgets.add(dict);
+        PdfArray kids = dict.getArray("Kids");
+        if (kids == null) return;
+        for (PdfBase item : kids) {
+            PdfBase resolved = item instanceof PdfObjectReference ? ((PdfObjectReference) item).dereference() : item;
+            if (resolved instanceof PdfDictionary) collectImageWidgets((PdfDictionary) resolved, widgets, visited);
+        }
+    }
+
+    /**
+     * Selects multiple values in a multi-select list box.
+     * @param fieldName full field name
+     * @param values option display names or export values
+     * @return true when all requested options were found and selected
+     */
+    public boolean fillField(String fieldName, String[] values) {
+        if (fieldName == null || values == null) return false;
+        org.aspose.pdf.forms.Form form = requireBoundForm();
+        Field field = form != null ? form.get(fieldName) : null;
+        if (!(field instanceof ListBoxField) || !((ListBoxField) field).isMultiSelect()) return false;
+        OptionCollection options = ((ListBoxField) field).getOptions();
+        java.util.SortedSet<Integer> selected = new java.util.TreeSet<>();
+        for (String value : values) {
+            int found = -1;
+            for (int i = 0; i < options.size(); i++) {
+                Option option = options.get(i);
+                if (value != null && (value.equals(option.getValue()) || value.equals(option.getDisplayName()))) {
+                    found = i; break;
+                }
+            }
+            if (found < 0 || !selected.add(found)) return false;
+        }
+        PdfArray selectedValues = new PdfArray();
+        PdfArray indices = new PdfArray();
+        for (int index : selected) {
+            selectedValues.add(new PdfString(options.get(index).getValue()));
+            indices.add(org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(index));
+        }
+        field.getPdfDictionary().set(PdfName.of("V"), selectedValues);
+        field.getPdfDictionary().set(PdfName.of("I"), indices);
+        return true;
+    }
+
+    // XFA-backed AcroForm fields commonly have indexed SOM names. Accept an
+    // unqualified leaf name only when it identifies exactly one field.
+    private static Field findUniqueFieldByShortName(org.aspose.pdf.forms.Form form, String name) {
+        Field match = null;
+        for (Field candidate : form.getFields()) {
+            String fullName = candidate.getFullName();
+            if (fullName == null) continue;
+            String leaf = fullName.substring(fullName.lastIndexOf('.') + 1);
+            int bracket = leaf.lastIndexOf('[');
+            if (bracket >= 0 && leaf.endsWith("]")) {
+                String index = leaf.substring(bracket + 1, leaf.length() - 1);
+                if (!index.isEmpty() && index.chars().allMatch(Character::isDigit)) {
+                    leaf = leaf.substring(0, bracket);
+                }
+            }
+            if (name.equals(leaf)) {
+                if (match != null) return null;
+                match = candidate;
+            }
+        }
+        return match;
     }
 
     /** Returns whether {@code value} matches an option's export value or display name. */
@@ -371,15 +576,19 @@ public class Form implements AutoCloseable {
      * Returns a field facade object for the specified field.
      *
      * @param fieldName the full name of the field
-     * @return the field object, or {@code null} if absent
+     * @return the field facade, or {@code null} if absent
      */
-    public Object getFieldFacade(String fieldName) {
+    public FormFieldFacade getFieldFacade(String fieldName) {
         try {
             org.aspose.pdf.forms.Form form = requireBoundForm();
             if (form == null) {
                 return null;
             }
-            return form.get(fieldName);
+            org.aspose.pdf.forms.Field field = form.get(fieldName);
+            if (field == null) return null;
+            FormFieldFacade facade = new FormFieldFacade();
+            facade.setPageNumber(field.getPageIndex());
+            return facade;
         } catch (Exception e) {
             LOG.log(Level.WARNING, "Failed to get field facade: " + fieldName, e);
             return null;
@@ -573,7 +782,15 @@ public class Form implements AutoCloseable {
                 if (value != null) {
                     Field field = form.get(fieldName);
                     if (field != null) {
-                        field.setValue(value);
+                        if (field instanceof CheckboxField && valueObj instanceof PdfString
+                                && "No".equalsIgnoreCase(value)
+                                && !value.equals(((CheckboxField) field).getExportValue())) {
+                            // FDF producers commonly encode an unchecked boolean as
+                            // a text string "No"; retain a real /No export state.
+                            ((CheckboxField) field).setChecked(false);
+                        } else {
+                            field.setValue(value);
+                        }
                         LOG.fine("Imported FDF field '" + fieldName + "' = '" + value + "'");
                     } else {
                         LOG.fine("FDF field '" + fieldName + "' not found in document form");
@@ -589,24 +806,146 @@ public class Form implements AutoCloseable {
 
     /**
      * Imports form data from an XML input stream.
-     * <p>
-     * <strong>Stub implementation.</strong> XML form data import is not yet supported.
-     *
      * @param xmlStream the XML input stream
      */
     public void importXml(InputStream xmlStream) {
-        LOG.warning("importXml is not yet implemented");
+        if (xmlStream == null) throw new IllegalArgumentException("XML input must not be null");
+        org.aspose.pdf.forms.Form form = requireBoundForm();
+        if (form == null) throw new IllegalStateException("No document bound");
+        try {
+            javax.xml.parsers.DocumentBuilder builder = org.aspose.pdf.engine.xml.SecureXml.newBuilder(true);
+            builder.setErrorHandler(new org.xml.sax.helpers.DefaultHandler() {
+                @Override public void error(org.xml.sax.SAXParseException e) throws org.xml.sax.SAXException { throw e; }
+                @Override public void fatalError(org.xml.sax.SAXParseException e) throws org.xml.sax.SAXException { throw e; }
+            });
+            org.w3c.dom.Element root = builder.parse(xmlStream).getDocumentElement();
+            if (root == null) return;
+            if ("fields".equals(root.getLocalName()) || "fields".equals(root.getNodeName())) {
+                org.w3c.dom.NodeList children = root.getChildNodes();
+                for (int i = 0; i < children.getLength(); i++) {
+                    if (!(children.item(i) instanceof org.w3c.dom.Element)) continue;
+                    org.w3c.dom.Element entry = (org.w3c.dom.Element) children.item(i);
+                    if (!"field".equals(entry.getNodeName())) continue;
+                    String name = entry.getAttribute("name");
+                    org.w3c.dom.NodeList valueElements = entry.getElementsByTagName("value");
+                    if (name.isEmpty() || valueElements.getLength() == 0) continue;
+                    String value = valueElements.item(0).getTextContent();
+                    Field field = form.get(name);
+                    if (field instanceof ListBoxField && ((ListBoxField) field).isMultiSelect()) {
+                        fillField(name, value.isEmpty() ? new String[0] : value.split(",", -1));
+                    } else {
+                        fillField(name, value);
+                    }
+                }
+            } else {
+                org.aspose.pdf.forms.xfa.XfaForm xfa = form.getXFA();
+                if (xfa != null) {
+                    if ("data".equals(root.getLocalName())
+                            && "http://www.xfa.org/schema/xfa-data/1.0/".equals(root.getNamespaceURI())) {
+                        java.util.Map<String, Integer> indices = new java.util.HashMap<>();
+                        for (org.w3c.dom.Node child = root.getFirstChild(); child != null; child = child.getNextSibling()) {
+                            if (!(child instanceof org.w3c.dom.Element)) continue;
+                            org.w3c.dom.Element element = (org.w3c.dom.Element) child;
+                            String name = element.getLocalName() != null ? element.getLocalName() : element.getNodeName();
+                            int index = indices.getOrDefault(name, 0); indices.put(name, index + 1);
+                            importXfaXmlNode(xfa, element, "", index, 1);
+                        }
+                    } else importXfaXmlNode(xfa, root, "", 0, 1);
+                }
+            }
+        } catch (org.xml.sax.SAXException | IOException e) {
+            throw new IllegalArgumentException("Cannot import form XML", e);
+        }
+    }
+
+    private static void importXfaXmlNode(org.aspose.pdf.forms.xfa.XfaForm xfa,
+                                          org.w3c.dom.Element element, String parent, int index, int depth) throws IOException {
+        if (depth > 256) throw new IllegalArgumentException("XFA XML nesting exceeds 256 levels");
+        String name = element.getLocalName() != null ? element.getLocalName() : element.getNodeName();
+        String path = parent.isEmpty() ? name + "[" + index + "]" : parent + "." + name + "[" + index + "]";
+        java.util.Map<String, Integer> indices = new java.util.HashMap<>();
+        boolean hasElements = false;
+        for (org.w3c.dom.Node n = element.getFirstChild(); n != null; n = n.getNextSibling()) {
+            if (!(n instanceof org.w3c.dom.Element)) continue;
+            hasElements = true;
+            org.w3c.dom.Element child = (org.w3c.dom.Element) n;
+            String childName = child.getLocalName() != null ? child.getLocalName() : child.getNodeName();
+            int childIndex = indices.getOrDefault(childName, 0);
+            indices.put(childName, childIndex + 1);
+            importXfaXmlNode(xfa, child, path, childIndex, depth + 1);
+        }
+        String dataNode = element.getAttributeNS("http://www.xfa.org/schema/xfa-data/1.0/", "dataNode");
+        if (!hasElements && !"dataGroup".equals(dataNode)) {
+            String current = xfa.get(path);
+            String value = element.getTextContent();
+            if (current != null && !current.equals(value)) xfa.set(path, value);
+        }
     }
 
     /**
      * Exports form data to an XML output stream.
-     * <p>
-     * <strong>Stub implementation.</strong> XML form data export is not yet supported.
-     *
      * @param xmlStream the XML output stream
      */
     public void exportXml(OutputStream xmlStream) {
-        LOG.warning("exportXml is not yet implemented");
+        if (xmlStream == null) throw new IllegalArgumentException("XML output must not be null");
+        org.aspose.pdf.forms.Form form = requireBoundForm();
+        if (form == null) throw new IllegalStateException("No document bound");
+        try {
+            org.w3c.dom.Document xml = org.aspose.pdf.engine.xml.SecureXml.newBuilder(true).newDocument();
+            org.aspose.pdf.forms.xfa.XfaForm xfa = form.getXFA();
+            org.w3c.dom.Document datasets = xfa != null ? xfa.getDatasets() : null;
+            org.w3c.dom.NodeList data = datasets != null
+                    ? datasets.getElementsByTagNameNS("http://www.xfa.org/schema/xfa-data/1.0/", "data") : null;
+            org.w3c.dom.Node dataRoot = data != null && data.getLength() > 0 ? data.item(0) : null;
+            org.w3c.dom.Element root = null;
+            if (dataRoot != null) {
+                int elementCount = 0;
+                for (org.w3c.dom.Node n = dataRoot.getFirstChild(); n != null; n = n.getNextSibling()) {
+                    if (n instanceof org.w3c.dom.Element) {
+                        elementCount++;
+                        root = (org.w3c.dom.Element) n;
+                    }
+                }
+                if (elementCount != 1) root = (org.w3c.dom.Element) dataRoot;
+            }
+            if (root != null) {
+                xml.appendChild(xml.importNode(root, true));
+            } else {
+                root = xml.createElement("fields"); xml.appendChild(root);
+                for (Field field : form.getFields()) {
+                    String name = field.getFullName();
+                    if (name == null || name.isEmpty()) continue;
+                    org.w3c.dom.Element entry = xml.createElement("field"); entry.setAttribute("name", name);
+                    org.w3c.dom.Element value = xml.createElement("value");
+                    value.setTextContent(xmlFieldValue(field)); entry.appendChild(value); root.appendChild(entry);
+                }
+            }
+            xmlStream.write(org.aspose.pdf.engine.xfa.packet.XfaPacketWriter.serialize(xml));
+            xmlStream.flush();
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException("Cannot export form XML", e);
+        }
+    }
+
+    private static String xmlFieldValue(Field field) {
+        PdfBase raw = field.getPdfDictionary().get("V");
+        if (raw instanceof PdfArray && field instanceof ListBoxField) {
+            java.util.List<String> values = new java.util.ArrayList<>();
+            PdfArray array = (PdfArray) raw;
+            OptionCollection options = ((ListBoxField) field).getOptions();
+            for (int i = 0; i < array.size(); i++) {
+                PdfBase item = array.get(i);
+                if (!(item instanceof PdfString)) continue;
+                String selected = ((PdfString) item).getString();
+                for (Option option : options) {
+                    if (selected.equals(option.getValue())) { selected = option.getDisplayName(); break; }
+                }
+                values.add(selected);
+            }
+            return String.join(",", values);
+        }
+        String value = field.getValue();
+        return value != null ? value : "";
     }
 
     /**
@@ -631,11 +970,16 @@ public class Form implements AutoCloseable {
         }
         java.util.List<org.aspose.pdf.forms.FormJsonSupport.FieldEntry> entries =
                 new java.util.ArrayList<>();
+        String dynamicJson = null;
         try {
             org.aspose.pdf.forms.Form form = document != null ? document.getForm() : null;
             if (form != null) {
                 Field[] fields = form.getFields();
                 if (fields != null) {
+                    org.aspose.pdf.forms.xfa.XfaForm xfa = form.getXFA();
+                    if (fields.length == 0 && xfa != null) {
+                        dynamicJson = org.aspose.pdf.forms.FormJsonSupport.xfaDataToJson(xfa.getDatasets(), indented);
+                    }
                     for (Field field : fields) {
                         String name = field.getPartialName();
                         if (name == null || name.isEmpty()) {
@@ -645,15 +989,18 @@ public class Form implements AutoCloseable {
                             continue;
                         }
                         String value = field.getValue();
+                        if (value == null && xfa != null && field.getFullName() != null) {
+                            value = xfa.get(field.getFullName());
+                        }
                         entries.add(new org.aspose.pdf.forms.FormJsonSupport.FieldEntry(
-                                name, field.getFieldFlags(), value == null ? "" : value));
+                                name, field.getFlags(), value == null ? "" : value));
                     }
                 }
             }
         } catch (Exception e) {
             LOG.warning("exportJson: failed to enumerate fields: " + e.getMessage());
         }
-        String json = org.aspose.pdf.forms.FormJsonSupport.toJson(entries, indented);
+        String json = dynamicJson != null ? dynamicJson : org.aspose.pdf.forms.FormJsonSupport.toJson(entries, indented);
         try {
             jsonStream.write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             jsonStream.flush();
@@ -687,32 +1034,106 @@ public class Form implements AutoCloseable {
             throw new java.io.UncheckedIOException("Failed to read JSON form data", e);
         }
         Object parsed = org.aspose.pdf.forms.FormJsonSupport.parse(json.trim());
-        if (!(parsed instanceof java.util.List)) {
+        if (!(parsed instanceof java.util.List) && !(parsed instanceof java.util.Map)) {
             return;
         }
         org.aspose.pdf.forms.Form form = requireBoundForm();
         if (form == null) {
             return;
         }
-        for (Object item : (java.util.List<Object>) parsed) {
-            if (!(item instanceof java.util.Map)) {
-                continue;
-            }
-            java.util.Map<String, Object> obj = (java.util.Map<String, Object>) item;
+        java.util.List<?> items = parsed instanceof java.util.List
+                ? (java.util.List<?>) parsed : java.util.Collections.singletonList(parsed);
+        java.util.List<java.util.Map<String, Object>> values = new java.util.ArrayList<>();
+        for (Object item : items) collectJsonValues(item, "", values);
+        for (java.util.Map<String, Object> obj : values) {
             Object name = obj.get("Name");
             Object value = obj.get("Value");
             if (name == null) {
                 continue;
             }
             Field field = form.get(name.toString());
-            if (field != null && value != null) {
+            if (field == null) field = findUniqueFieldByPartialName(form, name.toString());
+            if (value != null) {
                 try {
-                    field.setValue(value.toString());
+                    org.aspose.pdf.forms.xfa.XfaForm xfa = form.getXFA();
+                    String text = value.toString();
+                    if (text.indexOf('\r') >= 0 || text.indexOf('\n') >= 0) {
+                        Boolean multiline = field instanceof org.aspose.pdf.forms.TextBoxField
+                                ? Boolean.valueOf(((org.aspose.pdf.forms.TextBoxField) field).isMultiline())
+                                : xfaTextFieldMultiline(xfa, name.toString());
+                        if (Boolean.FALSE.equals(multiline)) {
+                            text = text.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ');
+                        }
+                    }
+                    if (field != null) {
+                        field.setValue(text);
+                        Object flags = obj.get("Flags");
+                        if (flags instanceof Number) field.setFlags(((Number) flags).intValue());
+                    }
+                    String xfaName = field != null && field.getFullName() != null
+                            ? field.getFullName() : name.toString();
+                    String currentXfaValue = xfa != null ? xfa.get(xfaName) : null;
+                    if (currentXfaValue != null && !currentXfaValue.equals(text)) {
+                        xfa.set(xfaName, text);
+                    }
                 } catch (Exception e) {
                     LOG.fine("importJson: could not set '" + name + "': " + e.getMessage());
                 }
             }
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void collectJsonValues(Object item, String parent, java.util.List<java.util.Map<String, Object>> out) {
+        if (!(item instanceof java.util.Map)) return;
+        java.util.Map<String, Object> obj = (java.util.Map<String, Object>) item;
+        Object rawName = obj.get("Name");
+        String name = rawName != null ? rawName.toString() : "";
+        String fullName = parent.isEmpty() ? name : name.isEmpty() ? parent : parent + "." + name;
+        if (obj.containsKey("Value") && !fullName.isEmpty()) {
+            java.util.Map<String, Object> value = new java.util.LinkedHashMap<>(obj);
+            value.put("Name", fullName);
+            out.add(value);
+        }
+        Object children = obj.get("ChildFields");
+        if (children instanceof java.util.List) {
+            for (Object child : (java.util.List<?>) children) collectJsonValues(child, fullName, out);
+        }
+    }
+
+    private static Field findUniqueFieldByPartialName(org.aspose.pdf.forms.Form form, String name) {
+        Field match = null;
+        for (Field candidate : form.getFields()) {
+            if (!name.equals(candidate.getPartialName())) continue;
+            if (match != null) return null;
+            match = candidate;
+        }
+        return match;
+    }
+
+    /** Returns the multiline flag for an unambiguous XFA text-edit template. */
+    private static Boolean xfaTextFieldMultiline(org.aspose.pdf.forms.xfa.XfaForm xfa, String name) {
+        if (xfa == null || name == null) return null;
+        org.w3c.dom.Node node = xfa.getFieldTemplate(name);
+        if (!(node instanceof org.w3c.dom.Element)) {
+            org.w3c.dom.Document template = xfa.getTemplate();
+            if (template == null) return null;
+            String leaf = name.substring(name.lastIndexOf('.') + 1).replaceFirst("\\[\\d+\\]$", "");
+            org.w3c.dom.NodeList fields = template.getElementsByTagNameNS("*", "field");
+            org.w3c.dom.Element found = null;
+            for (int i = 0; i < fields.getLength(); i++) {
+                org.w3c.dom.Element candidate = (org.w3c.dom.Element) fields.item(i);
+                if (!leaf.equals(candidate.getAttribute("name"))) continue;
+                if (found != null) return null;
+                found = candidate;
+            }
+            node = found;
+        }
+        if (!(node instanceof org.w3c.dom.Element)) return null;
+        org.w3c.dom.NodeList edits = ((org.w3c.dom.Element) node).getElementsByTagNameNS("*", "textEdit");
+        if (edits.getLength() != 1) return null;
+        String attribute = ((org.w3c.dom.Element) edits.item(0)).getAttribute("multiLine");
+        return "1".equals(attribute) || "true".equalsIgnoreCase(attribute);
     }
 
     /**

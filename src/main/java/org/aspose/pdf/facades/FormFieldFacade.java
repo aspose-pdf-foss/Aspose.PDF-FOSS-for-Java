@@ -31,9 +31,25 @@ public class FormFieldFacade {
     private double fontSize;
     private Color textColor;
     private String alignment;
+    private int pageNumber;
 
     /** Creates an empty facade. */
     public FormFieldFacade() {
+    }
+
+    /** Returns the 1-based page number, or zero when it is unknown.
+     * @return the field page number
+     */
+    public int getPageNumber() {
+        return pageNumber;
+    }
+
+    /** Sets the page number associated with this facade.
+     * @param pageNumber the 1-based page number, or zero when unknown
+     */
+    public void setPageNumber(int pageNumber) {
+        if (pageNumber < 0) throw new IllegalArgumentException("Page number must not be negative");
+        this.pageNumber = pageNumber;
     }
 
     /** Returns the field background colour, or {@code null} when unset. */

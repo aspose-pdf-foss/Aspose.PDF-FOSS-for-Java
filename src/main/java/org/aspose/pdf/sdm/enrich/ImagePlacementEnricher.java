@@ -60,6 +60,16 @@ public final class ImagePlacementEnricher {
      * @param pgm the geometry the SDM was read with
      */
     public static void enrich(Document doc, SdmDocument sdm, PgmModel pgm) {
+        enrich(doc, sdm, pgm, 0);
+    }
+
+    /** Recovers images from one page or from all pages.
+     * @param doc source document
+     * @param sdm semantic model to update
+     * @param pgm source geometry
+     * @param selectedPage one-based page, or zero for all pages
+     */
+    public static void enrich(Document doc, SdmDocument sdm, PgmModel pgm, int selectedPage) {
         if (!ENABLED || doc == null || sdm == null || pgm == null) {
             return;
         }
@@ -72,6 +82,7 @@ public final class ImagePlacementEnricher {
         long seq = 0;
         int added = 0;
         for (int pi = 1; pi <= pageCount; pi++) {
+            if (selectedPage != 0 && pi != selectedPage) continue;
             List<PgmRect> existing = existingImageRects(sdm, pgm, pi - 1);
             List<ImagePlacement> placements;
             try {

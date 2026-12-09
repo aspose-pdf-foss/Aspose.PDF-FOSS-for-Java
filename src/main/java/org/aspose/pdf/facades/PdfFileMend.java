@@ -25,11 +25,8 @@ import java.util.logging.Logger;
  *   mend.save("out.pdf");
  * }</pre>
  *
- * <p>For full {@link FormattedText} placement (legacy {@code AddText} API)
- * see {@link #addText(FormattedText, int, double, double)} — currently a
- * minimal stub that records intent without rendering glyphs (the C# fixture
- * PDFNEWNET-29975 needs the rich physical-segment layout pipeline that is
- * out of scope for FOSS).</p>
+ * <p>Formatted text can be placed with
+ * {@link #addText(FormattedText, int, double, double)}.</p>
  */
 public class PdfFileMend implements Closeable {
 
@@ -37,6 +34,26 @@ public class PdfFileMend implements Closeable {
 
     private Document document;
     private boolean ownsDocument;
+    private boolean wordWrap;
+    private WordWrapMode wrapMode = WordWrapMode.Default;
+
+    /** @return whether rectangular text is wrapped to its available width */
+    public boolean isWordWrap() { return wordWrap; }
+
+    /** @param enabled whether rectangular text is wrapped to its available width */
+    public void setWordWrap(boolean enabled) { this.wordWrap = enabled; }
+
+    /** @param enabled whether rectangular text is wrapped to its available width */
+    public void setIsWordWrap(boolean enabled) { this.wordWrap = enabled; }
+
+    /** @return the strategy used when wrapping is enabled */
+    public WordWrapMode getWrapMode() { return wrapMode; }
+
+    /** @param mode wrapping strategy, which must not be null */
+    public void setWrapMode(WordWrapMode mode) {
+        if (mode == null) throw new IllegalArgumentException("wrap mode must not be null");
+        this.wrapMode = mode;
+    }
 
     /** Empty {@code PdfFileMend}. Use {@link #setInputFile(String)} or {@link #bindPdf(Document)}. */
     public PdfFileMend() {
@@ -154,7 +171,7 @@ public class PdfFileMend implements Closeable {
     }
 
     /**
-     * Adds a JPEG image to the page directly, building the /XObject entry in
+     * Adds an image to the page directly, building the /XObject entry in
      * page resources and emitting the {@code q cm /imageRes Do Q} operator
      * stack. Bypasses {@code Page.addStamp(ImageStamp)} which only emits the
      * Do operator and does NOT register the image XObject — the
@@ -168,44 +185,55 @@ public class PdfFileMend implements Closeable {
             LOG.warning("addImageBytes requires a bound document and non-empty bytes");
             return false;
         }
-        if (jpegBytes.length < 4 || (jpegBytes[0] & 0xFF) != 0xFF || (jpegBytes[1] & 0xFF) != 0xD8) {
-            LOG.warning("addImageBytes only supports JPEG/JFIF input (SOI 0xFFD8 missing)");
-            return false;
-        }
         try {
             org.aspose.pdf.PageCollection pages = document.getPages();
             if (pageNumber < 1 || pageNumber > pages.getCount()) return false;
             Page page = pages.get(pageNumber);
 
-            int[] dims = readJpegDimensions(jpegBytes);
-            if (dims == null) {
-                LOG.warning("addImageBytes: could not read JPEG dimensions");
-                return false;
-            }
-            int width = dims[0];
-            int height = dims[1];
-            int components = dims[2];
-
             // Build the image XObject stream.
             org.aspose.pdf.engine.pdfobjects.PdfStream imgStream =
                     new org.aspose.pdf.engine.pdfobjects.PdfStream();
-            imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("Type"),
-                    org.aspose.pdf.engine.pdfobjects.PdfName.of("XObject"));
-            imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("Subtype"),
-                    org.aspose.pdf.engine.pdfobjects.PdfName.of("Image"));
-            imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("Width"),
-                    org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(width));
-            imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("Height"),
-                    org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(height));
-            imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("BitsPerComponent"),
-                    org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(8));
-            imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("ColorSpace"),
-                    org.aspose.pdf.engine.pdfobjects.PdfName.of(
-                            components == 4 ? "DeviceCMYK"
-                                    : components == 1 ? "DeviceGray" : "DeviceRGB"));
-            imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("Filter"),
-                    org.aspose.pdf.engine.pdfobjects.PdfName.of("DCTDecode"));
-            imgStream.setEncodedData(jpegBytes);
+            boolean jpeg = jpegBytes.length >= 2 && (jpegBytes[0] & 0xFF) == 0xFF
+                    && (jpegBytes[1] & 0xFF) == 0xD8;
+            int width;
+            int height;
+            if (jpeg) {
+                int[] dims = readJpegDimensions(jpegBytes);
+                if (dims == null) {
+                    LOG.warning("addImageBytes: could not read JPEG dimensions");
+                    return false;
+                }
+                width = dims[0];
+                height = dims[1];
+                int components = dims[2];
+                imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("Type"),
+                        org.aspose.pdf.engine.pdfobjects.PdfName.of("XObject"));
+                imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("Subtype"),
+                        org.aspose.pdf.engine.pdfobjects.PdfName.of("Image"));
+                imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("Width"),
+                        org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(width));
+                imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("Height"),
+                        org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(height));
+                imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("BitsPerComponent"),
+                        org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(8));
+                imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("ColorSpace"),
+                        org.aspose.pdf.engine.pdfobjects.PdfName.of(
+                                components == 4 ? "DeviceCMYK"
+                                        : components == 1 ? "DeviceGray" : "DeviceRGB"));
+                imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("Filter"),
+                        org.aspose.pdf.engine.pdfobjects.PdfName.of("DCTDecode"));
+                imgStream.setEncodedData(jpegBytes);
+            } else {
+                imgStream = org.aspose.pdf.XImage.createImageStream(jpegBytes);
+                width = imgStream.getInt("Width", 0);
+                height = imgStream.getInt("Height", 0);
+                // Stream objects, including a PNG soft mask, must be indirect (§7.3.8).
+                org.aspose.pdf.engine.pdfobjects.PdfBase mask = imgStream.get("SMask");
+                if (mask instanceof org.aspose.pdf.engine.pdfobjects.PdfStream) {
+                    imgStream.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("SMask"),
+                            document.registerImportedObject((org.aspose.pdf.engine.pdfobjects.PdfStream) mask));
+                }
+            }
 
             // Register in page Resources/XObject under a fresh name.
             org.aspose.pdf.Resources resources = page.ensureResources();
@@ -362,6 +390,58 @@ public class PdfFileMend implements Closeable {
     }
 
     /**
+     * Adds an image file to each selected page.
+     * @param imageFile image file path
+     * @param pageNumbers one-based page numbers
+     * @param llx left coordinate
+     * @param lly bottom coordinate
+     * @param urx right coordinate
+     * @param ury top coordinate
+     * @return true if all images were added
+     */
+    public boolean addImage(String imageFile, int[] pageNumbers,
+                            double llx, double lly, double urx, double ury) {
+        if (imageFile == null) return false;
+        try {
+            return addImageToPages(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(imageFile)),
+                    pageNumbers, llx, lly, urx, ury);
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "addImage failed: " + imageFile, e);
+            return false;
+        }
+    }
+
+    /**
+     * Adds a stream's image to each selected page without closing the stream.
+     * @param imageStream source image stream
+     * @param pageNumbers one-based page numbers
+     * @param llx left coordinate
+     * @param lly bottom coordinate
+     * @param urx right coordinate
+     * @param ury top coordinate
+     * @return true if all images were added
+     */
+    public boolean addImage(InputStream imageStream, int[] pageNumbers,
+                            double llx, double lly, double urx, double ury) {
+        if (imageStream == null) return false;
+        try {
+            return addImageToPages(imageStream.readAllBytes(), pageNumbers, llx, lly, urx, ury);
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "addImage(stream) failed", e);
+            return false;
+        }
+    }
+
+    private boolean addImageToPages(byte[] bytes, int[] pageNumbers,
+                                    double llx, double lly, double urx, double ury) throws IOException {
+        if (document == null || pageNumbers == null || pageNumbers.length == 0) return false;
+        int count = document.getPages().getCount();
+        for (int page : pageNumbers) if (page < 1 || page > count) return false;
+        for (int page : pageNumbers) if (!addImageBytes(bytes, page, llx, lly, urx, ury)) return false;
+        return true;
+    }
+
+    /**
      * Adds {@code text} to {@code pageNumber} starting at {@code (x, y)} (PDF
      * user-space coordinates, origin at bottom-left). Each line is shown via
      * a {@code BT … ET} block sandwiched between {@code q … Q} so existing
@@ -378,6 +458,29 @@ public class PdfFileMend implements Closeable {
      * are rendered top-to-bottom using {@code T*} between {@code Tj} calls.</p>
      */
     public boolean addText(FormattedText text, int pageNumber, double x, double y) {
+        return addTextInternal(text, pageNumber, x, y, Double.NaN);
+    }
+
+    /**
+     * Places text at the lower-left point of a bounding rectangle. The rectangle
+     * limits the horizontal extent; subsequent lines advance downwards.
+     *
+     * @param text formatted text to place
+     * @param pageNumber one-based page number
+     * @param llx left coordinate
+     * @param lly baseline of the first line
+     * @param urx right coordinate
+     * @param ury upper coordinate
+     * @return true if the text was added
+     */
+    public boolean addText(FormattedText text, int pageNumber, double llx, double lly,
+                           double urx, double ury) {
+        if (!Double.isFinite(llx) || !Double.isFinite(lly) || !Double.isFinite(urx)
+                || !Double.isFinite(ury) || urx <= llx || ury <= lly) return false;
+        return addTextInternal(text, pageNumber, llx, lly, urx - llx);
+    }
+
+    private boolean addTextInternal(FormattedText text, int pageNumber, double x, double y, double width) {
         if (document == null || text == null) {
             LOG.warning("PdfFileMend.addText: requires a bound document and non-null text");
             return false;
@@ -405,9 +508,32 @@ public class PdfFileMend implements Closeable {
             // that PDFNEWNET-32565 enforces.
             sb.append("\nq\n");
 
+            if (Double.isFinite(width)) {
+                // ISO 32000-1 8.5.4: the clip path limits painting without
+                // changing the searchable text in the content stream.
+                Rectangle pageRect = page.getRect();
+                sb.append(fmt(x)).append(' ').append(fmt(pageRect.getLLY())).append(' ')
+                        .append(fmt(width)).append(' ').append(fmt(pageRect.getHeight()))
+                        .append(" re W n\n");
+            }
+
             java.util.List<String> lineList = textLines(text);
-            float lineSpacing = text.getLineSpacing();
-            if (lineSpacing <= 0f) lineSpacing = fontSize * 1.2f;
+            java.util.List<Integer> sourceLines = new java.util.ArrayList<>();
+            if (wordWrap && Double.isFinite(width)) {
+                java.util.List<String> wrapped = new java.util.ArrayList<>();
+                for (int i = 0; i < lineList.size(); i++) {
+                    java.util.List<String> parts = wrapMode == WordWrapMode.ByWords
+                            ? org.aspose.pdf.engine.layout.TextLayoutHelper.wrapText(lineList.get(i), pdfFontName, fontSize, width)
+                            : wrapCharacters(lineList.get(i), pdfFontName, fontSize, width);
+                    wrapped.addAll(parts);
+                    for (int j = 0; j < parts.size(); j++) sourceLines.add(i);
+                }
+                lineList = wrapped;
+            } else {
+                for (int i = 0; i < lineList.size(); i++) sourceLines.add(i);
+            }
+            float lineSpacing = fontSize * 1.2f;
+            if (!Double.isFinite(width) && text.getLineSpacing() > 0f) lineSpacing = text.getLineSpacing();
 
             // Background rectangle (optional, painted before the text).
             if (text.getBackColor() != null && !lineList.isEmpty()) {
@@ -423,6 +549,43 @@ public class PdfFileMend implements Closeable {
                         .append(" re f\n");
             }
 
+            // A Type1 WinAnsi font cannot encode Hebrew and other Unicode
+            // scripts. Reuse TextBuilder's composite-font and ToUnicode path
+            // (ISO 32000-1 §§9.7, 9.10) while retaining the facade's clipping,
+            // background and per-line placement.
+            if (!java.nio.charset.Charset.forName("windows-1252").newEncoder().canEncode(text.getText())) {
+                page.appendToContentStream(sb.toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                org.aspose.pdf.text.TextBuilder builder = new org.aspose.pdf.text.TextBuilder(page);
+                double lineY = y;
+                for (int i = 0; i < lineList.size(); i++) {
+                    if (i > 0) {
+                        int previous = sourceLines.get(i - 1);
+                        float extra = Double.isFinite(width) && previous != sourceLines.get(i)
+                                ? text.spacingAfterLine(previous) : 0f;
+                        lineY -= lineSpacing + extra;
+                    }
+                    org.aspose.pdf.text.TextFragment fragment =
+                            new org.aspose.pdf.text.TextFragment(lineList.get(i));
+                    fragment.setPosition(new org.aspose.pdf.text.Position(x, lineY));
+                    // Standard PDF Type1 face names are not necessarily names
+                    // of installed TrueType fonts. Use their common system
+                    // equivalents when a Unicode font program is needed.
+                    String unicodeFontName = pdfFontName;
+                    if ("Times-Roman".equals(pdfFontName)) unicodeFontName = "Times New Roman";
+                    else if ("Helvetica".equals(pdfFontName)) unicodeFontName = "Arial";
+                    else if ("Courier".equals(pdfFontName)) unicodeFontName = "Courier New";
+                    fragment.getTextState().setFontName(unicodeFontName);
+                    fragment.getTextState().setFontSize(fontSize);
+                    fragment.getTextState().setForegroundColor(text.getTextColor() != null
+                            ? text.getTextColor() : org.aspose.pdf.Color.getBlack());
+                    // This facade's y coordinate is a PDF text baseline,
+                    // unlike TextBuilder's fragment lower-edge position.
+                    builder.appendTextAtBaseline(fragment);
+                }
+                page.appendToContentStream("Q\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                return true;
+            }
+
             // Foreground colour (default black).
             appendRgb(sb, text.getTextColor() != null
                     ? text.getTextColor() : org.aspose.pdf.Color.getBlack(), true);
@@ -433,7 +596,10 @@ public class PdfFileMend implements Closeable {
             for (int i = 0; i < lineList.size(); i++) {
                 if (i > 0) {
                     // Move down by lineSpacing for subsequent lines.
-                    sb.append("0 -").append(fmt(lineSpacing)).append(" Td\n");
+                    int previous = sourceLines.get(i - 1);
+                    float extra = Double.isFinite(width) && previous != sourceLines.get(i)
+                            ? text.spacingAfterLine(previous) : 0f;
+                    sb.append("0 -").append(fmt(lineSpacing + extra)).append(" Td\n");
                 }
                 sb.append(escapeLiteralString(lineList.get(i))).append(" Tj\n");
             }
@@ -446,6 +612,24 @@ public class PdfFileMend implements Closeable {
             LOG.log(Level.WARNING, "PdfFileMend.addText failed", e);
             return false;
         }
+    }
+
+    private static java.util.List<String> wrapCharacters(String text, String font, float size, double width) {
+        java.util.List<String> lines = new java.util.ArrayList<>();
+        if (text.isEmpty()) { lines.add(""); return lines; }
+        int start = 0;
+        while (start < text.length()) {
+            int end = start;
+            while (end < text.length()) {
+                int next = end + Character.charCount(text.codePointAt(end));
+                if (end > start && org.aspose.pdf.engine.layout.TextLayoutHelper.measureTextWidth(
+                        text.substring(start, next), font, size) > width) break;
+                end = next;
+            }
+            lines.add(text.substring(start, end));
+            start = end;
+        }
+        return lines;
     }
 
     /** Backwards-compatible float overload (matches the legacy C# signature). */

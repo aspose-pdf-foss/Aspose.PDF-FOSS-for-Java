@@ -64,6 +64,7 @@ public class Page {
     private java.util.List<Layer> _layers;
     private ArtifactCollection artifactsCache;
     private final List<TextFragment> syntheticTextFragments = new ArrayList<>();
+    private final List<Runnable> syntheticTextRefreshers = new ArrayList<>();
 
     // Cached, mutable operator view of /Contents. Populated lazily on the first
     // call to getContents(); reused across subsequent calls so that mutations
@@ -630,6 +631,26 @@ public class Page {
         this.contentsDegraded = false;
     }
 
+    /** Releases parsed page content after preserving pending operator changes.
+     * @throws IllegalStateException if pending edits cannot safely be preserved
+     * @throws java.io.UncheckedIOException if flushing pending content fails
+     */
+    public void freeMemory() {
+        if (contentsCache != null && contentsCache.hasSuppressedChanges()) {
+            throw new IllegalStateException("Resume pending operator updates before releasing page content");
+        }
+        if (contentsDirty && contentsDegraded) {
+            throw new IllegalStateException("Cannot release a modified page with an incompletely decoded content stream");
+        }
+        try {
+            flushContentsIfDirty();
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException("Cannot preserve page content before releasing it", e);
+        }
+        clearContentsCache();
+        LOG.fine("Released parsed page content");
+    }
+
     /**
      * Registers synthetic in-memory text fragments associated with this page.
      * These fragments are visible to extractors on the current page instance
@@ -651,6 +672,57 @@ public class Page {
      */
     public List<TextFragment> getSyntheticTextFragments() {
         return Collections.unmodifiableList(syntheticTextFragments);
+    }
+
+    /**
+     * Registers a final layout update for pending synthetic text.
+     *
+     * @param refresh update to run before pending text is written
+     */
+    public void addSyntheticTextRefresher(Runnable refresh) {
+        if (refresh != null) {
+            syntheticTextRefreshers.add(refresh);
+        }
+    }
+
+    /**
+     * Replaces a pending group of synthetic lines while preserving their order.
+     *
+     * @param previous lines previously registered on this page
+     * @param replacement newly laid out lines
+     */
+    public void replaceSyntheticTextFragments(List<TextFragment> previous, List<TextFragment> replacement) {
+        int index = previous.isEmpty() ? -1 : syntheticTextFragments.indexOf(previous.get(0));
+        if (index < 0) {
+            return;
+        }
+        syntheticTextFragments.removeAll(previous);
+        syntheticTextFragments.addAll(index, replacement);
+    }
+
+    /** Writes pending replacement lines once before the page is saved. */
+    boolean flushSyntheticTextFragments() {
+        if (syntheticTextFragments.isEmpty()) return false;
+        for (Runnable refresh : syntheticTextRefreshers) {
+            refresh.run();
+        }
+        syntheticTextRefreshers.clear();
+        org.aspose.pdf.text.TextBuilder builder = new org.aspose.pdf.text.TextBuilder(this);
+        while (!syntheticTextFragments.isEmpty()) {
+            TextFragment fragment = syntheticTextFragments.get(0);
+            // Replacement layout positions are lower edges; the synthetic
+            // unembedded/Type0 fonts use the extraction fallback descent of
+            // 0.2 em. Place the PDF text baseline accordingly (§9.4.4).
+            org.aspose.pdf.text.Position p = fragment.getPosition();
+            org.aspose.pdf.text.TextState state = fragment.getTextState();
+            double size = state != null && state.getFontSize() > 0 ? state.getFontSize() : 12;
+            double rise = state != null ? state.getTextRise() : 0;
+            if (p != null) fragment.setPosition(new org.aspose.pdf.text.Position(
+                    p.getXIndent(), p.getYIndent() + size * 0.2 - rise));
+            builder.appendTextAtBaseline(fragment);
+            syntheticTextFragments.remove(0);
+        }
+        return true;
     }
 
     /**
@@ -984,6 +1056,16 @@ public class Page {
             throw new IllegalArgumentException("Absorber must not be null");
         }
         absorber.visit(this);
+    }
+
+    /** Visits the page annotations with a type selector.
+     * @param selector the annotation selector
+     */
+    public void accept(AnnotationSelector selector) {
+        if (selector == null) throw new IllegalArgumentException("Selector must not be null");
+        for (org.aspose.pdf.annotations.Annotation annotation : getAnnotations()) {
+            selector.visit(annotation);
+        }
     }
 
     /**
@@ -2019,8 +2101,32 @@ public class Page {
         double yIndent = stamp.getYIndent() + stamp.getBottomMargin();
         double recordedWidth = stamp.getWidth() > 0 ? stamp.getWidth() : estimateTextStampWidth(stamp);
         double recordedHeight = stamp.getHeight() > 0 ? stamp.getHeight() : estimateTextStampHeight(stamp);
-        double x = resolveStampX(stamp.getHorizontalAlignment(), xIndent, recordedWidth, box);
-        double y = resolveStampY(stamp.getVerticalAlignment(), yIndent, recordedHeight, box);
+        int pageRotation = ((getRotate() % 360) + 360) % 360;
+        boolean alignedOnRotatedPage = (pageRotation == 90 || pageRotation == 180 || pageRotation == 270)
+                && (stamp.getHorizontalAlignment() != null && stamp.getHorizontalAlignment() != HorizontalAlignment.None
+                    || stamp.getVerticalAlignment() != null && stamp.getVerticalAlignment() != VerticalAlignment.None);
+        double x;
+        double y;
+        if (alignedOnRotatedPage) {
+            // Resolve alignment in the displayed CropBox, then map its anchor
+            // back to default user space (ISO 32000-1, 7.7.3.3 and 8.3.2).
+            Rectangle crop = getCropBox();
+            if (crop == null) crop = box;
+            boolean quarterTurn = pageRotation == 90 || pageRotation == 270;
+            Rectangle display = new Rectangle(0, 0, quarterTurn ? crop.getHeight() : crop.getWidth(),
+                    quarterTurn ? crop.getWidth() : crop.getHeight());
+            double dx = resolveStampX(stamp.getHorizontalAlignment(), xIndent, recordedWidth, display);
+            double dy = resolveStampY(stamp.getVerticalAlignment(), yIndent, recordedHeight, display);
+            switch (pageRotation) {
+                case 90: x = crop.getURX() - dy; y = crop.getLLY() + dx; break;
+                case 180: x = crop.getURX() - dx; y = crop.getURY() - dy; break;
+                case 270: x = crop.getLLX() + dy; y = crop.getURY() - dx; break;
+                default: x = dx; y = dy;
+            }
+        } else {
+            x = resolveStampX(stamp.getHorizontalAlignment(), xIndent, recordedWidth, box);
+            y = resolveStampY(stamp.getVerticalAlignment(), yIndent, recordedHeight, box);
+        }
 
         Document targetDocument = owningDocument;
         PdfObjectReference formRef = stamp.getCachedFormReference();
@@ -2049,7 +2155,7 @@ public class Page {
             String gsName = installStampOpacityGState(resources, stampOpacity, stamp.getStampId());
             builder.setExtGState(gsName);
         }
-        double rotation = stamp.getRotateAngle();
+        double rotation = stamp.getRotateAngle() + (alignedOnRotatedPage ? pageRotation : 0);
         // Zoom scales the placement matrix so the drawn XObject is magnified
         // (matrix a/d = cos*zoom, b/c = ±sin*zoom). Without this, setZoom was a
         // no-op (matrix stayed unit-scaled). See TextStamp.getZoom / setZoom.
@@ -2098,6 +2204,7 @@ public class Page {
         // Build the Image XObject PdfStream up-front so we can register it
         // under a unique resource name before emitting the Do operator.
         PdfStream imageXObject = XImage.createImageStream(imageBytes);
+        imageXObject.set("StampId", PdfInteger.valueOf(stamp.getStampId()));
 
         Resources resources = ensureResources();
         PdfDictionary xObjects = resources.getXObjects();
@@ -2111,19 +2218,38 @@ public class Page {
         Rectangle box = getMediaBox();
         if (box == null) box = new Rectangle(0, 0, 612, 792);
 
-        double w = stamp.getWidth() > 0 ? stamp.getWidth() : 100;
-        double h = stamp.getHeight() > 0 ? stamp.getHeight() : 100;
-        double x = box.getLLX() + stamp.getXIndent();
-        double y = box.getLLY() + stamp.getYIndent();
+        double zoom = stamp.getZoom() > 0 ? stamp.getZoom() : 1;
+        double zoomX = stamp.getZoomX() > 0 ? stamp.getZoomX() : zoom;
+        double zoomY = stamp.getZoomY() > 0 ? stamp.getZoomY() : zoom;
+        double w = (stamp.getWidth() > 0 ? stamp.getWidth() : imageXObject.getInt("Width", 100)) * zoomX;
+        double h = (stamp.getHeight() > 0 ? stamp.getHeight() : imageXObject.getInt("Height", 100)) * zoomY;
+        double rad = Math.toRadians(stamp.getRotateAngle());
+        double cos = Math.cos(rad), sin = Math.sin(rad);
+        // ISO 32000-1 §8.3.4: align the transformed image's bounding box,
+        // then translate its original (rotated) origin back into page space.
+        double minX = Math.min(0, w * cos) + Math.min(0, -h * sin);
+        double minY = Math.min(0, w * sin) + Math.min(0, h * cos);
+        double boundingWidth = Math.abs(w * cos) + Math.abs(h * sin);
+        double boundingHeight = Math.abs(w * sin) + Math.abs(h * cos);
+        double indentX = stamp.getXIndent() + stamp.getLeftMargin();
+        double indentY = stamp.getYIndent() + stamp.getBottomMargin();
+        double x = resolveStampX(stamp.getHorizontalAlignment(), indentX, boundingWidth, box);
+        double y = resolveStampY(stamp.getVerticalAlignment(), indentY, boundingHeight, box);
+        if (stamp.getHorizontalAlignment() != null && stamp.getHorizontalAlignment() != HorizontalAlignment.None) {
+            x -= minX;
+        }
+        if (stamp.getVerticalAlignment() != null && stamp.getVerticalAlignment() != VerticalAlignment.None) {
+            y -= minY;
+        }
 
         ContentStreamBuilder builder = new ContentStreamBuilder();
         builder.saveState();
+        if (stamp.getOpacity() < 1) {
+            builder.setExtGState(installStampOpacityGState(resources, stamp.getOpacity(), stamp.getStampId()));
+        }
 
         double rotation = stamp.getRotateAngle();
         if (rotation != 0) {
-            double rad = Math.toRadians(rotation);
-            double cos = Math.cos(rad);
-            double sin = Math.sin(rad);
             builder.concatMatrix(cos, sin, -sin, cos, x, y);
             builder.concatMatrix(w, 0, 0, h, 0, 0);
         } else {
@@ -2139,7 +2265,8 @@ public class Page {
         } else {
             appendToContentStream(ops);
         }
-        recordStampInfo("ImageStamp", stamp.getStampId(), null, x, y, w, h, imageRes);
+        recordStampInfo("ImageStamp", stamp.getStampId(), null,
+                x + minX, y + minY, boundingWidth, boundingHeight, imageRes);
     }
 
     /**

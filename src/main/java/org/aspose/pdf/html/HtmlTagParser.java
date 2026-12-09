@@ -26,7 +26,7 @@ public class HtmlTagParser {
         "allowfullscreen","async","autofocus","autoplay","checked","controls",
         "default","defer","disabled","formnovalidate","hidden","ismap","loop",
         "multiple","muted","nomodule","novalidate","open","playsinline",
-        "readonly","required","reversed","selected");
+        "readonly","required","reversed","selected","wrap");
 
     // ---------------------------------------------------------------------
     // Precompiled patterns. ISO note: none here; this is HTML-cleanup tooling.
@@ -51,6 +51,9 @@ public class HtmlTagParser {
         Pattern.compile("(?i)(<style[^>]*>)([\\s\\S]*?)(</style>)");
     private static final Pattern COMMENT_PATTERN =
         Pattern.compile("<!--[\\s\\S]*?-->");
+    /** A less-than sign that cannot begin an HTML tag or declaration. */
+    private static final Pattern BARE_LESS_THAN_PATTERN =
+        Pattern.compile("<(?![A-Za-z/!?])");
     private static final Pattern XMLNS_DQ_PATTERN =
         Pattern.compile("\\s+xmlns\\s*=\\s*\"[^\"]*\"");
     private static final Pattern XMLNS_SQ_PATTERN =
@@ -64,9 +67,6 @@ public class HtmlTagParser {
      */
     private static final Pattern ATTR_GAP_PATTERN =
         Pattern.compile("([\"'])([a-zA-Z][\\w-]*=[\"'])");
-    /** Unquoted attribute values: name=value -> name="value". */
-    private static final Pattern UNQUOTED_ATTR_PATTERN =
-        Pattern.compile("(?<=\\s)(\\w+)=([a-zA-Z][a-zA-Z0-9_.:-]*)(?=\\s|/?>)");
     /** Inline event-handler attributes (onclick, onchange, …). Their JavaScript
      *  bodies frequently contain {@code <}, {@code &} and quotes that break XML;
      *  they are never rendered, so strip them wholesale (both quote styles). */
@@ -84,11 +84,6 @@ public class HtmlTagParser {
      *  invalid in XML (no matching open) and a common legacy-HTML defect. */
     private static final Pattern VOID_CLOSE_PATTERN =
         Pattern.compile("(?i)</(" + String.join("|", VOID_ELEMENTS) + ")\\s*>");
-    /** Single alternation over all boolean attributes: 1 pass instead of 21. */
-    private static final Pattern BOOLEAN_ATTRS_PATTERN =
-        Pattern.compile("(?i)(<[a-zA-Z][^>]*\\s)(" + String.join("|", BOOLEAN_ATTRS)
-            + ")(?=\\s|/?>)");
-
     /**
      * Named HTML entities mapped to their replacement characters. Used by the
      * single-pass entity scanner. XML built-ins (amp/lt/gt/quot/apos) and
@@ -143,6 +138,16 @@ public class HtmlTagParser {
                 } catch (Exception e2b) {
                     // ignore; fall through
                 }
+                // HTML fragments are often truncated after their last child.
+                // Close remaining open elements before discarding markup, so
+                // controls and other non-text content are preserved.
+                if (Pattern.compile("(?i)<(?:input|textarea|select|button)\\b").matcher(cleaned).find()) {
+                    try {
+                        return parseAsXml(ensureXmlStructure(closeUnterminatedElements(cleaned)));
+                    } catch (Exception ignored) {
+                        // More complex malformed nesting is handled below.
+                    }
+                }
                 // Targeted repair: unwrap <textarea> to its text. Kept OUT of
                 // cleanHtml so a well-formed document keeps textarea as a real
                 // multiline form field; only markup that already failed reaches
@@ -159,6 +164,69 @@ public class HtmlTagParser {
                 } catch (Exception e2d) {
                     // ignore; fall through to aggressive clean
                 }
+                // Some legacy generators emit an empty quoted CSS value inside
+                // an attribute using the same quote character, and duplicate a
+                // quote at the end of an attribute. Repair these only after the
+                // normal parse failed so valid attribute contents stay intact.
+                String repaired = noTextarea.replaceAll("''(?=\\s*/?>)", "'").replaceAll(
+                        "(?i)(font-(?:style|weight)\\s*:)\\s*'\\s*'(?=\\s*;)", "$1")
+                        .replaceAll("(?i)(font-(?:style|weight)\\s*:)\\s*'\\s*'(?=\\s*>)", "$1'");
+                // Some generators emit a CSS declaration in place of an
+                // attribute, e.g. <span font-weight: bold;">. It is not a
+                // style attribute; discard the malformed tokens while keeping
+                // the span and its content. This runs only after parse failure.
+                String withBadSpanRepaired = repaired.replaceAll("(?i)<span\\s+font-(?:weight|style)\\s*:\\s*"
+                        + "[a-z0-9-]+\\s*;\\s*[\"']\\s*>", "<span>");
+                boolean repairedBadSpan = !withBadSpanRepaired.equals(repaired);
+                repaired = withBadSpanRepaired;
+                try {
+                    return parseAsXml(ensureXmlStructure(repaired));
+                } catch (Exception e2e) {
+                    // Continue with the existing fallback chain.
+                }
+                // HTML permits a value-less attribute even when it is not one
+                // of the standard boolean attributes (e.g. malformed <a h>).
+                // Repair only after ordinary parsing failed so valid inputs keep
+                // their exact attribute values and quotes.
+                String bareAttributes = normalizeBareAttributes(repaired);
+                try {
+                    return parseAsXml(ensureXmlStructure(bareAttributes));
+                } catch (Exception e2bare) {
+                    // HTML keeps the first occurrence of a duplicate attribute;
+                    // XML rejects the whole document. Repair only after failure.
+                    String deduplicated = removeDuplicateAttributes(bareAttributes);
+                    try {
+                        return parseAsXml(ensureXmlStructure(deduplicated));
+                    } catch (Exception ignored) {
+                        // Continue with the existing recovery chain.
+                    }
+                    try {
+                        return parseAsXml(ensureXmlStructure(autoCloseAll(bareAttributes)));
+                    } catch (Exception ignored) {
+                        // Continue with the remaining fallbacks.
+                    }
+                }
+                if (repairedBadSpan) {
+                    try {
+                        return parseAsXml(ensureXmlStructure(balanceMisnestedTags(bareAttributes)));
+                    } catch (Exception ignored) {
+                        // Keep the existing fallback if this targeted repair fails.
+                    }
+                }
+                // XML disallows literal angle brackets in quoted attributes,
+                // although malformed HTML generators sometimes put markup in
+                // href values. Escape those characters without stripping the
+                // surrounding element or its visible children.
+                String escapedAttrs = cleanHtml(escapeAttributeAngles(html));
+                try {
+                    return parseAsXml(ensureXmlStructure(escapedAttrs));
+                } catch (Exception e2f) {
+                    try {
+                        return parseAsXml(ensureXmlStructure(autoCloseAll(escapedAttrs)));
+                    } catch (Exception e2g) {
+                        // Continue with the existing fallback chain.
+                    }
+                }
                 // Last resort: aggressive clean
                 try {
                     return parseAsXml(ensureXmlStructure(aggressiveClean(cleaned)));
@@ -171,6 +239,18 @@ public class HtmlTagParser {
                         return parseAsXml(ensureXmlStructure(cleanHtml(bodyOnly)));
                     } catch (Exception e4) {
                         LOG.warning("HTML body-only fallback failed: " + e4.getMessage());
+                    }
+                    // Some generators emit orphan bold end tags. Browsers
+                    // ignore them; XML rejects the surrounding document.
+                    // Only accept the repair if it makes the whole tree valid.
+                    String normalized = normalizeBareAttributes(escapedAttrs);
+                    String withoutOrphanBold = removeOrphanBoldClosings(normalized);
+                    if (!withoutOrphanBold.equals(normalized)) {
+                        try {
+                            return parseAsXml(ensureXmlStructure(withoutOrphanBold));
+                        } catch (Exception ignored) {
+                            // Preserve the established plain-text fallback.
+                        }
                     }
                     // Ultra-fallback: strip ALL tags and wrap plain text. Remove
                     // <style>/<script> BODIES first so their CSS/JS text is not
@@ -187,6 +267,278 @@ public class HtmlTagParser {
                 }
             }
         }
+    }
+
+    /** Removes bold end tags that have no open matching element in their HTML ancestry. */
+    private static String removeOrphanBoldClosings(String html) {
+        Pattern tags = Pattern.compile("(?is)<!--.*?-->|<(style|script)\\b[^>]*>.*?</\\1\\s*>"
+                + "|<(/?)([a-z][a-z0-9:-]*)\\b(?:[^>\\\"']|\\\"[^\\\"]*+\\\"|'[^']*+')*+>");
+        Matcher matcher = tags.matcher(html);
+        java.util.Deque<String> open = new java.util.ArrayDeque<>();
+        StringBuilder result = new StringBuilder(html.length());
+        int last = 0;
+        while (matcher.find()) {
+            result.append(html, last, matcher.start());
+            last = matcher.end();
+            String name = matcher.group(3);
+            if (name == null) {
+                result.append(matcher.group());
+                continue;
+            }
+            String tag = name.toLowerCase(java.util.Locale.ROOT);
+            if (!matcher.group(2).isEmpty()) {
+                if (("b".equals(tag) || "strong".equals(tag)) && !open.contains(tag)) continue;
+                if (open.contains(tag)) {
+                    while (!open.pop().equals(tag)) {
+                        // Track HTML ancestry; emitted markup remains unchanged.
+                    }
+                }
+            } else if (!matcher.group().matches("(?s).*/\\s*>") && !VOID_ELEMENTS.contains(tag)) {
+                open.push(tag);
+            }
+            result.append(matcher.group());
+        }
+        result.append(html, last, html.length());
+        return result.toString();
+    }
+
+    private static String removeDuplicateAttributes(String html) {
+        Pattern attributes = Pattern.compile("\\s+([^\\s=/>]+)(?:\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s>]+))?");
+        StringBuilder result = new StringBuilder(html.length());
+        int cursorInHtml = 0;
+        while (cursorInHtml < html.length()) {
+            int start = html.indexOf('<', cursorInHtml);
+            if (start < 0 || start + 1 == html.length()) break;
+            if (!Character.isLetter(html.charAt(start + 1))) {
+                result.append(html, cursorInHtml, start + 1);
+                cursorInHtml = start + 1;
+                continue;
+            }
+            int end = start + 1;
+            char quote = 0;
+            for (; end < html.length(); end++) {
+                char ch = html.charAt(end);
+                if (quote != 0) {
+                    if (ch == quote) quote = 0;
+                } else if (ch == '\'' || ch == '"') quote = ch;
+                else if (ch == '>' || ch == '<') break;
+            }
+            if (end == html.length() || html.charAt(end) != '>') {
+                result.append(html, cursorInHtml, start + 1);
+                cursorInHtml = start + 1;
+                continue;
+            }
+            result.append(html, cursorInHtml, start);
+            String value = html.substring(start, end + 1);
+            int nameEnd = 1;
+            while (nameEnd < value.length() && !Character.isWhitespace(value.charAt(nameEnd))
+                    && value.charAt(nameEnd) != '>' && value.charAt(nameEnd) != '/') nameEnd++;
+            Matcher attr = attributes.matcher(value);
+            attr.region(nameEnd, value.length() - 1);
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            StringBuilder kept = new StringBuilder();
+            int cursor = 0;
+            while (attr.find()) {
+                kept.append(value, cursor, attr.start());
+                if (seen.add(attr.group(1).toLowerCase(java.util.Locale.ROOT))) kept.append(attr.group());
+                cursor = attr.end();
+            }
+            kept.append(value, cursor, value.length());
+            result.append(kept);
+            cursorInHtml = end + 1;
+        }
+        result.append(html, cursorInHtml, html.length());
+        return result.toString();
+    }
+
+    /** Repairs misnested closing tags after the targeted malformed-span repair. */
+    private static String balanceMisnestedTags(String html) {
+        Pattern tags = Pattern.compile("(?is)<!--.*?-->|<(style|script)\\b[^>]*>.*?</\\1\\s*>"
+                + "|<(/?)([a-z][a-z0-9:-]*)\\b(?:[^>\\\"']|\\\"[^\\\"]*+\\\"|'[^']*+')*+>");
+        Matcher matcher = tags.matcher(html);
+        java.util.Deque<String> open = new java.util.ArrayDeque<>();
+        StringBuilder result = new StringBuilder(html.length() + 128);
+        int last = 0;
+        while (matcher.find()) {
+            result.append(html, last, matcher.start());
+            last = matcher.end();
+            String tag = matcher.group(3);
+            if (tag == null) { result.append(matcher.group()); continue; }
+            String lower = tag.toLowerCase(java.util.Locale.ROOT);
+            if (!matcher.group(2).isEmpty()) {
+                boolean found = false;
+                for (String active : open) if (active.equalsIgnoreCase(tag)) { found = true; break; }
+                if (found) {
+                    while (!open.isEmpty()) {
+                        String active = open.pop();
+                        result.append("</").append(active).append('>');
+                        if (active.equalsIgnoreCase(tag)) break;
+                    }
+                }
+            } else {
+                // Close an unfinished cell or row only inside the nearest
+                // table, so nested tables never close an ancestor's row.
+                if ("tr".equals(lower)) closeWithinScope(open, result, "tr", "table");
+                else if ("td".equals(lower) || "th".equals(lower))
+                    closeWithinScope(open, result, "td|th", "tr|table");
+                else if ("tbody".equals(lower) || "thead".equals(lower) || "tfoot".equals(lower))
+                    closeWithinScope(open, result, "tbody|thead|tfoot", "table");
+                if (lower.matches("p|div|table|ul|ol|h[1-6]|section|article")) {
+                    boolean pendingParagraph = false;
+                    for (String active : open) {
+                        if (active.equalsIgnoreCase("p")) { pendingParagraph = true; break; }
+                        if (active.matches("(?i)td|th|body")) break;
+                    }
+                    if (pendingParagraph) {
+                        while (!open.isEmpty()) {
+                            String active = open.pop();
+                            result.append("</").append(active).append('>');
+                            if (active.equalsIgnoreCase("p")) break;
+                        }
+                    }
+                }
+                result.append(matcher.group());
+                if (!matcher.group().matches("(?s).*/\\s*>") && !VOID_ELEMENTS.contains(lower)) open.push(tag);
+            }
+        }
+        result.append(html, last, html.length());
+        while (!open.isEmpty()) result.append("</").append(open.pop()).append('>');
+        return result.toString();
+    }
+
+    private static void closeWithinScope(java.util.Deque<String> open, StringBuilder result,
+                                         String target, String boundary) {
+        boolean found = false;
+        for (String active : open) {
+            if (active.matches("(?i)" + target)) { found = true; break; }
+            if (active.matches("(?i)" + boundary)) break;
+        }
+        if (!found) return;
+        while (!open.isEmpty()) {
+            String active = open.pop();
+            result.append("</").append(active).append('>');
+            if (active.matches("(?i)" + target)) break;
+        }
+    }
+
+    private static String closeUnterminatedElements(String html) {
+        Pattern tags = Pattern.compile("(?is)<!--.*?-->|<(style|script)\\b[^>]*>.*?</\\1\\s*>"
+                + "|<(/?)([a-z][a-z0-9:-]*)\\b(?:[^>\\\"']|\\\"[^\\\"]*+\\\"|'[^']*+')*+>");
+        Matcher matcher = tags.matcher(html);
+        java.util.Deque<String> open = new java.util.ArrayDeque<>();
+        while (matcher.find()) {
+            String tag = matcher.group(3);
+            if (tag == null) continue;
+            tag = tag.toLowerCase(java.util.Locale.ROOT);
+            if (!matcher.group(2).isEmpty()) {
+                if (open.isEmpty() || !open.peek().equals(tag)) return html;
+                open.pop();
+            } else if (!matcher.group().matches("(?s).*/\\s*>")
+                    && !java.util.Arrays.asList("area", "base", "br", "col", "embed", "hr",
+                    "img", "input", "link", "meta", "param", "source", "track", "wbr").contains(tag)) {
+                open.push(tag);
+            }
+        }
+        if (open.isEmpty()) return html;
+        StringBuilder result = new StringBuilder(html);
+        while (!open.isEmpty()) result.append("</").append(open.pop()).append('>');
+        return result.toString();
+    }
+
+    /** Quotes value-less attributes in opening tags without touching quoted values. */
+    private static String normalizeBareAttributes(String html) {
+        return normalizeBareAttributes(html, false, false);
+    }
+
+    private static String normalizeBareAttributes(String html, boolean booleansOnly, boolean quoteUnquoted) {
+        StringBuilder out = new StringBuilder(html.length());
+        int i = 0;
+        while (i < html.length()) {
+            if (html.charAt(i) != '<' || i + 1 >= html.length()
+                    || !Character.isLetter(html.charAt(i + 1))) {
+                out.append(html.charAt(i++));
+                continue;
+            }
+            out.append('<');
+            i++;
+            while (i < html.length() && !Character.isWhitespace(html.charAt(i))
+                    && html.charAt(i) != '>' && html.charAt(i) != '/') out.append(html.charAt(i++));
+            while (i < html.length() && html.charAt(i) != '>') {
+                char c = html.charAt(i);
+                if (Character.isWhitespace(c) || c == '/') { out.append(c); i++; continue; }
+                int start = i;
+                while (i < html.length() && !Character.isWhitespace(html.charAt(i))
+                        && html.charAt(i) != '=' && html.charAt(i) != '/' && html.charAt(i) != '>') i++;
+                if (start == i) { out.append(html.charAt(i++)); continue; }
+                out.append(html, start, i);
+                int afterName = i;
+                while (i < html.length() && Character.isWhitespace(html.charAt(i))) i++;
+                if (i >= html.length() || html.charAt(i) != '=') {
+                    String name = html.substring(start, afterName);
+                    if (!booleansOnly) out.append("=\"\"");
+                    else if (BOOLEAN_ATTRS.contains(name.toLowerCase(java.util.Locale.ROOT))) {
+                        out.append("=\"").append(name).append('"');
+                    }
+                    out.append(html, afterName, i);
+                    continue;
+                }
+                out.append(html, afterName, ++i);
+                while (i < html.length() && Character.isWhitespace(html.charAt(i))) out.append(html.charAt(i++));
+                if (i < html.length() && (html.charAt(i) == '\'' || html.charAt(i) == '"')) {
+                    char quote = html.charAt(i++);
+                    out.append(quote);
+                    while (i < html.length() && html.charAt(i) != quote) out.append(html.charAt(i++));
+                    if (i < html.length()) out.append(html.charAt(i++));
+                } else {
+                    int valueStart = i;
+                    while (i < html.length() && !Character.isWhitespace(html.charAt(i))
+                            && html.charAt(i) != '>'
+                            && !(html.charAt(i) == '/' && i + 1 < html.length() && html.charAt(i + 1) == '>')) i++;
+                    String value = html.substring(valueStart, i);
+                    boolean simple = value.matches("[a-zA-Z][a-zA-Z0-9_.:-]*");
+                    boolean mimeType = html.substring(start, afterName).equalsIgnoreCase("type")
+                            && value.matches("[a-zA-Z][a-zA-Z0-9_.+-]*/[a-zA-Z0-9][a-zA-Z0-9_.+-]*");
+                    if (quoteUnquoted && (simple || mimeType)) {
+                        out.append('"').append(value).append('"');
+                    } else out.append(value);
+                }
+            }
+            if (i < html.length()) out.append(html.charAt(i++));
+        }
+        return out.toString();
+    }
+
+    /** Escapes XML-significant angle brackets inside quoted tag attributes. */
+    private static String escapeAttributeAngles(String html) {
+        StringBuilder result = new StringBuilder(html.length());
+        boolean tag = false;
+        char quote = 0;
+        for (int i = 0; i < html.length(); i++) {
+            char c = html.charAt(i);
+            if (!tag) {
+                if (c == '<' && i + 1 < html.length()
+                        && (Character.isLetter(html.charAt(i + 1)) || html.charAt(i + 1) == '/')) {
+                    tag = true;
+                }
+                result.append(c);
+            } else if (quote != 0) {
+                if (c == quote) {
+                    quote = 0;
+                    result.append(c);
+                } else if (c == '<') {
+                    result.append("&lt;");
+                } else if (c == '>') {
+                    result.append("&gt;");
+                } else {
+                    result.append(c);
+                }
+            } else {
+                if (c == '\'' || c == '"') quote = c;
+                else if (c == '>') tag = false;
+                result.append(c);
+            }
+        }
+        return result.toString();
     }
 
     /**
@@ -215,6 +567,10 @@ public class HtmlTagParser {
         // Remove HTML comments (after IE conditionals are handled)
         html = COMMENT_PATTERN.matcher(html).replaceAll("");
 
+        // In HTML a '<' followed by e.g. '$', a digit, or whitespace is text,
+        // but XML rejects it. Escape it before the entity and markup passes.
+        html = BARE_LESS_THAN_PATTERN.matcher(html).replaceAll("&lt;");
+
         // Strip xmlns attributes (cause namespace issues in non-namespace-aware mode)
         html = XMLNS_DQ_PATTERN.matcher(html).replaceAll("");
         html = XMLNS_SQ_PATTERN.matcher(html).replaceAll("");
@@ -230,18 +586,9 @@ public class HtmlTagParser {
         // </br> after tables, which otherwise collapses the whole parse.
         html = VOID_CLOSE_PATTERN.matcher(html).replaceAll("");
 
-        // Fix boolean attributes (single alternation pass): controls → controls="controls".
-        // A tag may carry several (<input checked disabled>); each pass fixes the first
-        // boolean attr after a '<', so repeat until stable (capped for safety).
-        for (int i = 0; i < 8; i++) {
-            String next = BOOLEAN_ATTRS_PATTERN.matcher(html).replaceAll("$1$2=\"$2\"");
-            if (next.equals(html)) break;
-            html = next;
-        }
-
-        // Fix unquoted attribute values: name=value → name="value"
-        // But skip already-quoted values and numeric entities
-        html = UNQUOTED_ATTR_PATTERN.matcher(html).replaceAll("$1=\"$2\"");
+        // Normalize bare booleans and simple unquoted values, without touching
+        // text or already-quoted attribute values.
+        html = normalizeBareAttributes(html, true, true);
 
         // Replace named HTML entities, escape bare ampersands, and map unknown
         // entities — all in a single forward scan (was 32+ separate passes).

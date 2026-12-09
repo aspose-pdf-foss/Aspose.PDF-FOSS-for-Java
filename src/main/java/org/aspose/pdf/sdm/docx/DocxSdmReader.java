@@ -1,7 +1,6 @@
 package org.aspose.pdf.sdm.docx;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -10,8 +9,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.logging.Logger;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 
 import javax.xml.parsers.DocumentBuilderFactory;
 
@@ -35,6 +32,8 @@ import org.aspose.pdf.sdm.TableCell;
 import org.aspose.pdf.sdm.TableRow;
 import org.aspose.pdf.sdm.TextStyle;
 import org.aspose.pdf.sdm.ThematicBreak;
+import org.aspose.pdf.sdm.OoxmlReadLimits;
+import org.aspose.pdf.sdm.OoxmlZipReader;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
@@ -52,6 +51,11 @@ import org.w3c.dom.NodeList;
  * {@code gridSpan}/{@code vMerge}, inline and anchored pictures (media parts),
  * page size from {@code sectPr} (recorded as {@code page-width/height}
  * metadata for the layout).</p>
+ *
+ * <p>Each read is isolated from the previous package. The public read methods
+ * are synchronized, so sequential and concurrent calls on one reader cannot
+ * interleave mutable parsing state; separate reader instances remain the
+ * preferred choice for independent concurrent workloads.</p>
  */
 public final class DocxSdmReader {
 
@@ -59,6 +63,21 @@ public final class DocxSdmReader {
 
     private static final double PT_PER_EMU = 1.0 / 12700.0;
     private static final double PT_PER_TWIP = 1.0 / 20.0;
+
+    private final OoxmlReadLimits readLimits;
+
+    /** Creates a reader with bounded OOXML resource limits. */
+    public DocxSdmReader() {
+        this(new OoxmlReadLimits());
+    }
+
+    /** Creates a reader with caller-selected OOXML resource limits. */
+    public DocxSdmReader(OoxmlReadLimits limits) {
+        if (limits == null) {
+            throw new IllegalArgumentException("OOXML read limits must not be null");
+        }
+        this.readLimits = limits.copy();
+    }
 
     /** rId → relationship target (media path or external URL). */
     private final Map<String, String> relTargets = new HashMap<>();
@@ -117,11 +136,33 @@ public final class DocxSdmReader {
      * @return the document model
      * @throws IOException when the package or a required part cannot be parsed
      */
-    public SdmDocument read(byte[] docx) throws IOException {
+    public synchronized SdmDocument read(byte[] docx) throws IOException {
+        resetReadState();
         if (docx == null) {
             throw new IllegalArgumentException("docx bytes must not be null");
         }
-        parts = unzip(docx);
+        parts = OoxmlZipReader.read(docx, readLimits);
+        return readParts();
+    }
+
+    /**
+     * Stream convenience form of {@link #read(byte[])}.
+     *
+     * @param in the package stream (fully read; not closed)
+     * @return the document model
+     * @throws IOException when the package cannot be parsed
+     */
+    public synchronized SdmDocument read(InputStream in) throws IOException {
+        if (in == null) {
+            throw new IllegalArgumentException("input stream must not be null");
+        }
+        resetReadState();
+        parts = OoxmlZipReader.read(in, readLimits);
+        return readParts();
+    }
+
+    /** Parses the package parts after the bounded ZIP phase has completed. */
+    private SdmDocument readParts() throws IOException {
         byte[] documentXml = parts.get("word/document.xml");
         if (documentXml == null) {
             throw new IOException("not a .docx package: word/document.xml missing");
@@ -146,20 +187,34 @@ public final class DocxSdmReader {
     }
 
     /**
-     * Stream convenience form of {@link #read(byte[])}.
-     *
-     * @param in the package stream (fully read; not closed)
-     * @return the document model
-     * @throws IOException when the package cannot be parsed
+     * Clears every package-scoped and parser-scoped value before a new read.
+     * This is intentionally broader than clearing {@code parts}: relationship,
+     * style, numbering, furniture, field, and pending-figure state can all
+     * influence the next result even when the next package omits those parts.
      */
-    public SdmDocument read(InputStream in) throws IOException {
-        ByteArrayOutputStream bos = new ByteArrayOutputStream(1 << 16);
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = in.read(buf)) > 0) {
-            bos.write(buf, 0, n);
-        }
-        return read(bos.toByteArray());
+    private void resetReadState() {
+        relTargets.clear();
+        relExternal.clear();
+        media.clear();
+        numOrdered.clear();
+        headingStyles.clear();
+        styleProps.clear();
+        defaultRunSize = 0;
+        paraInherit = null;
+        furnitureMode = false;
+        fldDepth = 0;
+        fldInstr.setLength(0);
+        fldSuppressCached = false;
+        fldEmitted = false;
+        sdm = null;
+        imageSeq = 0;
+        parts = null;
+        headerLines.clear();
+        footerLines.clear();
+        headerDistance = 0;
+        footerDistance = 0;
+        pendingFigures.clear();
+        pendingPageBreak = false;
     }
 
     // ------------------------------------------------------------- block level
@@ -1359,23 +1414,6 @@ public final class DocxSdmReader {
     void drainPendingFigures(List<SdmBlock> out) {
         out.addAll(pendingFigures);
         pendingFigures.clear();
-    }
-
-    private static Map<String, byte[]> unzip(byte[] docx) throws IOException {
-        Map<String, byte[]> parts = new HashMap<>();
-        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(docx))) {
-            ZipEntry e;
-            byte[] buf = new byte[8192];
-            while ((e = zis.getNextEntry()) != null) {
-                ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                int n;
-                while ((n = zis.read(buf)) > 0) {
-                    bos.write(buf, 0, n);
-                }
-                parts.put(e.getName(), bos.toByteArray());
-            }
-        }
-        return parts;
     }
 
     private static org.w3c.dom.Document parse(byte[] xml) throws IOException {

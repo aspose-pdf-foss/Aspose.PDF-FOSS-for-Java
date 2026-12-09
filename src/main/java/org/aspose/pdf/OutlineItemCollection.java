@@ -216,6 +216,8 @@ public class OutlineItemCollection implements Iterable<OutlineItemCollection> {
         } else if (dest == null) {
             dict.remove(PdfName.of("Dest"));
             dict.remove(PdfName.of("A"));
+        } else {
+            throw new IllegalArgumentException("An outline destination must be an explicit or named destination");
         }
     }
 
@@ -475,13 +477,31 @@ public class OutlineItemCollection implements Iterable<OutlineItemCollection> {
         rebuildChildLinks();
     }
 
-    /**
-     * Removes all child outline items from this bookmark.
-     */
+    /** Removes this bookmark and its descendants from the outline hierarchy. */
     public void delete() {
+        if (rootOutlines != null) rootOutlines.removeItem(dict);
+    }
+
+    /** Removes all children while retaining this bookmark. */
+    public void clear() {
         ensureChildren();
         children.clear();
         rebuildChildLinks();
+    }
+
+    boolean removeDescendant(PdfDictionary target, java.util.Set<PdfDictionary> visited) {
+        if (!visited.add(dict)) return false;
+        ensureChildren();
+        for (int i = 0; i < children.size(); i++) {
+            OutlineItemCollection child = children.get(i);
+            if (child.dict == target) {
+                children.remove(i);
+                rebuildChildLinks();
+                return true;
+            }
+            if (child.removeDescendant(target, visited)) return true;
+        }
+        return false;
     }
 
     /**

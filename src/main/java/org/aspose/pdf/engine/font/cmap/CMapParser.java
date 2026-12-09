@@ -196,17 +196,41 @@ public final class CMapParser {
                     if (dstEnd < 0) break;
                     String dstHex = block.substring(dstStart + 1, dstEnd).trim();
 
-                    int dstBase = Integer.parseInt(dstHex, 16);
-                    for (int code = lo; code <= hi; code++) {
-                        int dstCode = dstBase + (code - lo);
-                        mappings.put(code, String.valueOf((char) dstCode));
-                    }
                     pos = dstEnd + 1;
+                    dstHex = dstHex.replaceAll("\\s", "");
+                    if (dstHex.length() < 2 || (dstHex.length() & 1) != 0) continue;
+                    char[] destination = dstHex.toCharArray();
+                    for (char digit : destination) {
+                        if (Character.digit(digit, 16) < 0) {
+                            throw new NumberFormatException("Invalid destination hex");
+                        }
+                    }
+                    // ISO 32000-1 §9.10.3: increment the final byte of the
+                    // destination string, which can contain multiple UTF-16
+                    // code units, including surrogate pairs and ligatures.
+                    // Carry beyond that byte preserves legacy recovery for
+                    // malformed ranges, whose result the standard leaves undefined.
+                    for (int code = lo;; code++) {
+                        mappings.put(code, hexToUnicodeString(new String(destination)));
+                        if (code == hi || !incrementHex(destination)) break;
+                    }
                 }
             } catch (NumberFormatException e) {
                 LOG.fine(() -> "Skipping invalid bfrange entry");
             }
         }
+    }
+
+    private static boolean incrementHex(char[] value) {
+        for (int i = value.length - 1; i >= 0; i--) {
+            int digit = Character.digit(value[i], 16);
+            if (digit < 15) {
+                value[i] = "0123456789ABCDEF".charAt(digit + 1);
+                return true;
+            }
+            value[i] = '0';
+        }
+        return false;
     }
 
     private static void parseArrayRange(int lo, int hi, String arrayContent,

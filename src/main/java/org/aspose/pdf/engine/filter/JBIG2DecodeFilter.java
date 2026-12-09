@@ -890,9 +890,16 @@ public final class JBIG2DecodeFilter implements PdfFilter {
             // May have additional table selection bytes
         }
 
-        // §7.4.3.1.3: Refinement AT pixels (if SBREFINE and arithmetic)
-        if (sbRefine && !sbHuff) {
-            off += (sbrTemplate == 0) ? 4 : 2;
+        // T.88 7.4.3.1.3: template 0 carries two signed adaptive pixels;
+        // template 1 has a fixed template and no adaptive-pixel bytes.
+        int[] refinementAtX = {-1, -1};
+        int[] refinementAtY = {-1, -1};
+        if (sbRefine && sbrTemplate == 0) {
+            if (off + 4 > seg.dataOffset + seg.dataLength) return;
+            refinementAtX[0] = segData[off++];
+            refinementAtY[0] = segData[off++];
+            refinementAtX[1] = segData[off++];
+            refinementAtY[1] = segData[off++];
         }
 
         // §7.4.3.1.4: Number of symbol instances
@@ -962,7 +969,7 @@ public final class JBIG2DecodeFilter implements PdfFilter {
         int iaContexts = 512;
         // §A.3: the IAID context tree holds 2^(SBSYMCODELEN+1) nodes.
         int iaidContexts = 1 << (symCodeLen + 1);
-        int totalContexts = safeContextCount(5 * iaContexts, iaContexts, iaidContexts);
+        int totalContexts = safeContextCount(5 * iaContexts + (1 << 13), iaContexts, iaidContexts);
         if (totalContexts <= 0) {
             LOG.warning("JBIG2: unreasonable text-region context count in segment "
                     + seg.number + "; skipping region");
@@ -981,6 +988,7 @@ public final class JBIG2DecodeFilter implements PdfFilter {
         int cxIARDH = cxIARDW + iaContexts;
         int cxIARDX = cxIARDH + iaContexts;
         int cxIARDY = cxIARDX + iaContexts;
+        int cxRefinement = cxIARDY + iaContexts;
 
         // Decode symbol instances (§6.4.5)
         int instancesDecoded = 0;
@@ -1034,9 +1042,28 @@ public final class JBIG2DecodeFilter implements PdfFilter {
                 // Handle refinement if applicable
                 if (sbRefine) {
                     int ri = arith.decodeInteger(cxIARI);
-                    if (ri != Integer.MIN_VALUE && ri != 0) {
-                        // Refinement: skip for now (use base symbol as-is)
-                        // Would decode RDWI, RDHI, RDXI, RDYI and refine the symbol
+                    if (ri == Integer.MIN_VALUE) return;
+                    if (ri != 0) {
+                        int dw = arith.decodeInteger(cxIARDW);
+                        int dh = arith.decodeInteger(cxIARDH);
+                        int dx = arith.decodeInteger(cxIARDX);
+                        int dy = arith.decodeInteger(cxIARDY);
+                        if (dw == Integer.MIN_VALUE || dh == Integer.MIN_VALUE
+                                || dx == Integer.MIN_VALUE || dy == Integer.MIN_VALUE) return;
+                        long newWidth = (long) symW + dw;
+                        long newHeight = (long) symH + dh;
+                        if (newWidth <= 0 || newHeight <= 0 || newWidth > MAX_JBIG2_DIMENSION
+                                || newHeight > MAX_JBIG2_DIMENSION
+                                || safePixelCount((int) newWidth, (int) newHeight) < 0) return;
+                        long refX = Math.floorDiv((long) dw, 2) + dx;
+                        long refY = Math.floorDiv((long) dh, 2) + dy;
+                        if (refX < Integer.MIN_VALUE || refX > Integer.MAX_VALUE
+                                || refY < Integer.MIN_VALUE || refY > Integer.MAX_VALUE) return;
+                        symBitmap = decodeRefinementBitmap(arith, cxRefinement, symBitmap,
+                                symW, symH, (int) newWidth, (int) newHeight,
+                                (int) refX, (int) refY, sbrTemplate, refinementAtX, refinementAtY);
+                        symW = (int) newWidth;
+                        symH = (int) newHeight;
                     }
                 }
 
@@ -1087,6 +1114,51 @@ public final class JBIG2DecodeFilter implements PdfFilter {
     // ═══════════════════════════════════════════════════════════════
     //  Main decode
     // ═══════════════════════════════════════════════════════════════
+
+    /** Decode a text-symbol refinement with shared arithmetic statistics (T.88 6.3, 6.4.11). */
+    private static boolean[] decodeRefinementBitmap(ArithmeticDecoder arith, int contextBase,
+            boolean[] reference, int refWidth, int refHeight, int width, int height,
+            int refDx, int refDy, int template, int[] atX, int[] atY) {
+        boolean[] result = new boolean[width * height];
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int context = 0;
+                if (template == 0) {
+                    context = (context << 1) | px(result, width, height, y + atY[0], x + atX[0]);
+                    context = (context << 1) | px(result, width, height, y - 1, x);
+                    context = (context << 1) | px(result, width, height, y - 1, x + 1);
+                    context = (context << 1) | px(result, width, height, y, x - 1);
+                } else {
+                    context = (context << 1) | px(result, width, height, y - 1, x - 1);
+                    context = (context << 1) | px(result, width, height, y - 1, x);
+                    context = (context << 1) | px(result, width, height, y - 1, x + 1);
+                    context = (context << 1) | px(result, width, height, y, x - 1);
+                }
+                int rx = x - refDx;
+                int ry = y - refDy;
+                if (template == 0) {
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry + atY[1], rx + atX[1]);
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry - 1, rx);
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry - 1, rx + 1);
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry, rx - 1);
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry, rx);
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry, rx + 1);
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry + 1, rx - 1);
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry + 1, rx);
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry + 1, rx + 1);
+                } else {
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry - 1, rx);
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry, rx - 1);
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry, rx);
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry, rx + 1);
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry + 1, rx);
+                    context = (context << 1) | px(reference, refWidth, refHeight, ry + 1, rx + 1);
+                }
+                result[y * width + x] = arith.decode(contextBase + context) != 0;
+            }
+        }
+        return result;
+    }
 
     @Override
     public byte[] decode(byte[] encoded, PdfDictionary params) throws IOException {

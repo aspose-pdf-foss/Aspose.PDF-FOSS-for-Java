@@ -196,7 +196,16 @@ public final class XfaPacketReader {
 
     static Document parseXml(byte[] data) {
         try {
-            return newBuilder().parse(new ByteArrayInputStream(data));
+            DocumentBuilder builder = newBuilder();
+            // Packet arrays may contain deliberately incomplete preamble and
+            // postamble fragments. Parsing failure is expected here; the
+            // default SAX handler would print it directly to stderr before we
+            // can try the fragment fallback.
+            builder.setErrorHandler(new org.xml.sax.helpers.DefaultHandler() {
+                @Override public void error(org.xml.sax.SAXParseException e) throws SAXException { throw e; }
+                @Override public void fatalError(org.xml.sax.SAXParseException e) throws SAXException { throw e; }
+            });
+            return builder.parse(new ByteArrayInputStream(data));
         } catch (SAXException | IOException e) {
             LOG.log(Level.FINE, "XML parsing failed", e);
             return null;

@@ -111,32 +111,31 @@ public class TextFragmentAbsorber extends TextAbsorber {
      */
     @Override
     public void visit(Page page) throws IOException {
-        super.visit(page);
-
-        // Sprint 34 Bug A: pass document.getParser() so indirect references
-        // inside the page (font dictionaries, XObject streams) can be resolved.
-        // visitDocumentCombined (L465) already does this; the per-page path
-        // was an oversight that left TFA unable to dereference indirect objects.
+        // Share one extraction between formatted output and fragment searching.
         TextExtractor extractor = new TextExtractor(
                 page.getOwningDocument() != null ? page.getOwningDocument().getParser() : null);
         List<TextFragment> allFragments = extractor.extract(page);
+        appendExtractedText(page, allFragments);
 
         if (searchPhrase == null || searchPhrase.isEmpty()) {
             // Empty-phrase TFA extracts all visible text. Sprint 41 (PDFNEWNET_27157_3_1):
             // the TextSearchOptions area filter (and exclude/page-bounds filters) must
             // still be honoured here — previously this path bypassed shouldIncludeMatch
             // entirely, returning every fragment regardless of the rectangle filter.
-            Rectangle areaFilter = textSearchOptions != null ? textSearchOptions.getRectangle() : null;
-            List<TextFragment> visibleFragments = normalizeVisibleFragments(allFragments);
-            for (TextFragment frag : visibleFragments) {
+            Rectangle areaFilter = textSearchOptions != null
+                    ? searchAreaInPageSpace(page, textSearchOptions.getRectangle()) : null;
+            for (TextFragment frag : allFragments) {
                 frag.setPage(page);
-                if (shouldIncludeMatch(frag, page, areaFilter)) {
-                    textFragments.add(frag);
+                TextFragment selected = areaFilter == null ? frag : clipFragmentToArea(frag, page, areaFilter);
+                if (selected != null && shouldIncludeMatch(selected, page, null)) {
+                    selected.setTextReplaceOptions(getTextReplaceOptions());
+                    textFragments.add(selected);
                 }
             }
         } else {
             boolean isRegex = textSearchOptions != null && textSearchOptions.isRegularExpressionUsed();
-            Rectangle areaFilter = textSearchOptions != null ? textSearchOptions.getRectangle() : null;
+            Rectangle areaFilter = textSearchOptions != null
+                    ? searchAreaInPageSpace(page, textSearchOptions.getRectangle()) : null;
 
             // PDFNEWNET_30639: on a /Rotate 90|270 page the glyph runs advance
             // along the unrotated Y axis, so buildSpans' same-line heuristic
@@ -176,8 +175,82 @@ public class TextFragmentAbsorber extends TextAbsorber {
             visitDocumentCombined(document);
             return;
         }
+        int firstNewFragment = textFragments.size() + 1;
         for (int i = 1; i <= document.getPages().size(); i++) {
             visit(document.getPages().get(i));
+        }
+        // A document visit reports the contents of a reused Form XObject once,
+        // matching Aspose's document-level traversal. Individual page visits
+        // still report every appearance on that page (ISO 32000-1 §8.10).
+        java.util.IdentityHashMap<org.aspose.pdf.engine.pdfobjects.PdfStream, java.util.Set<String>> seen =
+                new java.util.IdentityHashMap<>();
+        for (int i = firstNewFragment; i <= textFragments.size();) {
+            TextFragment fragment = textFragments.get(i);
+            org.aspose.pdf.engine.pdfobjects.PdfStream stream = fragment.getSourceContentStream();
+            if (stream != null) {
+                String key = fragment.getSourceOperatorIndex() + ":" + fragment.getSourceTextStart()
+                        + ":" + fragment.getSourceTextLength();
+                if (!seen.computeIfAbsent(stream, ignored -> new java.util.HashSet<>()).add(key)) {
+                    textFragments.remove(i);
+                    continue;
+                }
+            }
+            i++;
+        }
+    }
+
+    /**
+     * Visits a page collection, including regular-expression matches that span
+     * adjacent pages when the expression explicitly permits whitespace.
+     *
+     * @param pages pages to search
+     * @throws IOException if text extraction fails
+     */
+    public void visit(org.aspose.pdf.PageCollection pages) throws IOException {
+        if (pages == null) {
+            throw new IllegalArgumentException("pages must not be null");
+        }
+        for (Page page : pages) {
+            visit(page);
+        }
+        if (searchPhrase == null || !searchPhrase.contains("\\s")
+                || textSearchOptions == null || !textSearchOptions.isRegularExpressionUsed()
+                || hasAreaFilter()) {
+            return;
+        }
+        int flags = !textSearchOptions.isCaseSensitive()
+                ? Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE : 0;
+        Pattern pattern = Pattern.compile(searchPhrase, flags);
+        List<TextFragment> previous = null;
+        for (Page page : pages) {
+            TextExtractor extractor = new TextExtractor(
+                    page.getOwningDocument() != null ? page.getOwningDocument().getParser() : null);
+            List<TextFragment> current = extractor.extract(page);
+            for (TextFragment fragment : current) {
+                fragment.setPage(page);
+            }
+            if (previous != null && !previous.isEmpty() && !current.isEmpty()) {
+                List<TextFragment> pair = new ArrayList<>(previous.size() + current.size());
+                pair.addAll(previous);
+                pair.addAll(current);
+                StringBuilder fullText = new StringBuilder();
+                List<FragmentSpan> spans = buildSpans(pair, fullText, "\r\n");
+                Matcher matcher = pattern.matcher(fullText);
+                while (matcher.find()) {
+                    List<FragmentSpan> involved = spansForRange(spans, matcher.start(), matcher.end() - matcher.start());
+                    if (involved.size() < 2
+                            || involved.get(0).fragment.getPage() == involved.get(involved.size() - 1).fragment.getPage()) {
+                        continue;
+                    }
+                    Page firstPage = involved.get(0).fragment.getPage();
+                    TextFragment match = buildMatchFragment(matcher.group(), spans, matcher.start(),
+                            matcher.end() - matcher.start(), firstPage);
+                    if (shouldIncludeMatch(match, firstPage, null) && !containsEquivalentMatch(match)) {
+                        textFragments.add(match);
+                    }
+                }
+            }
+            previous = current;
         }
     }
 
@@ -391,15 +464,19 @@ public class TextFragmentAbsorber extends TextAbsorber {
         List<FragmentSpan> spans = buildSpans(fragments, fullText);
         boolean caseSensitive = textSearchOptions == null || textSearchOptions.isCaseSensitive();
         String haystack = fullText.toString();
-        String needle = searchPhrase;
+        // buildSpans uses LF for synthetic line boundaries regardless of the
+        // platform. Accept the CRLF spelling without shifting source offsets.
+        String normalizedPhrase = searchPhrase.replace("\r\n", "\n");
+        boolean normalizeSpaces = normalizedPhrase.indexOf(' ') >= 0 && !normalizedPhrase.trim().isEmpty();
+        String needle = normalizedPhrase;
         if (!caseSensitive) {
             haystack = haystack.toLowerCase(Locale.ROOT);
             needle = needle.toLowerCase(Locale.ROOT);
         }
         int idx = 0;
         int found = 0;
-        while ((idx = haystack.indexOf(needle, idx)) >= 0) {
-            TextFragment match = buildMatchFragment(searchPhrase, spans, idx, searchPhrase.length(), page);
+        while (!normalizeSpaces && (idx = haystack.indexOf(needle, idx)) >= 0) {
+            TextFragment match = buildMatchFragment(normalizedPhrase, spans, idx, normalizedPhrase.length(), page);
             // Mirror searchRegex(): dedup equivalent matches. Without this, exact
             // search could emit duplicates that the regex path already suppresses
             // (asymmetry — see Sprint 29 Bug #3).
@@ -408,6 +485,56 @@ public class TextFragmentAbsorber extends TextAbsorber {
                 found++;
             }
             idx += Math.max(1, needle.length());
+        }
+
+        // A ToUnicode CMap may map one source code to multiple whitespace
+        // characters (ISO 32000-1 §9.10.3). Match horizontal whitespace
+        // sequences containing a space while retaining the original range.
+        if (normalizeSpaces) {
+            StringBuilder expression = new StringBuilder();
+            for (int i = 0; i < normalizedPhrase.length(); i++) {
+                char ch = normalizedPhrase.charAt(i);
+                expression.append(ch == ' ' ? "[\\t\\r \\u00a0]*[ \\u00a0][\\t\\r \\u00a0]*"
+                        : Pattern.quote(String.valueOf(ch)));
+            }
+            int flags = caseSensitive ? 0 : Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
+            Matcher expandedSpaceMatch = Pattern.compile(expression.toString(), flags).matcher(fullText);
+            while (expandedSpaceMatch.find()) {
+                String actualText = expandedSpaceMatch.group();
+                String matchedPhrase = actualText.length() == normalizedPhrase.length()
+                        && (caseSensitive ? actualText.equals(normalizedPhrase)
+                                : actualText.equalsIgnoreCase(normalizedPhrase))
+                        ? normalizedPhrase : actualText;
+                TextFragment match = buildMatchFragment(matchedPhrase, spans, expandedSpaceMatch.start(),
+                        actualText.length(), page);
+                if (shouldIncludeMatch(match, page, areaFilter) && !containsEquivalentMatch(match)) {
+                    textFragments.add(match);
+                    found++;
+                }
+            }
+        }
+
+        if (found == 0 && normalizedPhrase.indexOf('\t') >= 0) {
+            // Producers sometimes encode a single tab stop as a sequence of
+            // tab, CR, space and non-breaking space. Keep offsets into the
+            // original text so a later edit addresses the original operators.
+            StringBuilder expression = new StringBuilder();
+            for (int i = 0; i < normalizedPhrase.length(); i++) {
+                char ch = normalizedPhrase.charAt(i);
+                expression.append(ch == '\t' ? "[\\t\\r \\u00a0]*\\t[\\t\\r \\u00a0]*"
+                        : Pattern.quote(String.valueOf(ch)));
+            }
+            int flags = caseSensitive ? 0 : Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
+            Matcher whitespaceMatch = Pattern.compile(expression.toString(), flags).matcher(fullText);
+            while (whitespaceMatch.find()) {
+                String actualText = whitespaceMatch.group();
+                TextFragment match = buildMatchFragment(actualText, spans, whitespaceMatch.start(),
+                        actualText.length(), page);
+                if (shouldIncludeMatch(match, page, areaFilter) && !containsEquivalentMatch(match)) {
+                    textFragments.add(match);
+                    found++;
+                }
+            }
         }
 
         // RTL fallback (RTL2/RTL3_changeText): a multi-word RTL phrase is
@@ -421,15 +548,48 @@ public class TextFragmentAbsorber extends TextAbsorber {
             if (visualNeedle != null) {
                 idx = 0;
                 while ((idx = haystack.indexOf(visualNeedle, idx)) >= 0) {
-                    TextFragment match = buildMatchFragment(searchPhrase, spans, idx,
+                    TextFragment match = buildMatchFragment(normalizedPhrase, spans, idx,
                             visualNeedle.length(), page);
                     if (shouldIncludeMatch(match, page, areaFilter) && !containsEquivalentMatch(match)) {
                         textFragments.add(match);
+                        found++;
                     }
                     idx += Math.max(1, visualNeedle.length());
                 }
             }
         }
+        if (found == 0) {
+            // Some generated PDFs store RTL runs in logical order while other
+            // producers store visual order. buildSpans reverses each RTL run;
+            // if the normal lookup failed, try the corresponding spelling of
+            // the query while keeping the original matched source offsets.
+            String reversedRuns = TextAbsorber.reverseRtlRuns(needle);
+            if (!reversedRuns.equals(needle)) {
+                idx = 0;
+                while ((idx = haystack.indexOf(reversedRuns, idx)) >= 0) {
+                    int end = idx + reversedRuns.length();
+                    // A partial reversed run has different character offsets in
+                    // the source and cannot safely be edited using this span.
+                    if ((idx > 0 && isRtlLetter(haystack.charAt(idx - 1)))
+                            || (end < haystack.length() && isRtlLetter(haystack.charAt(end)))) {
+                        idx++;
+                        continue;
+                    }
+                    TextFragment match = buildMatchFragment(normalizedPhrase, spans, idx,
+                            reversedRuns.length(), page);
+                    if (shouldIncludeMatch(match, page, areaFilter) && !containsEquivalentMatch(match)) {
+                        textFragments.add(match);
+                    }
+                    idx += Math.max(1, reversedRuns.length());
+                }
+            }
+        }
+    }
+
+    private static boolean isRtlLetter(char ch) {
+        byte direction = Character.getDirectionality(ch);
+        return direction == Character.DIRECTIONALITY_RIGHT_TO_LEFT
+                || direction == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC;
     }
 
     /**
@@ -473,23 +633,46 @@ public class TextFragmentAbsorber extends TextAbsorber {
         Matcher matcher = pattern.matcher(fullText.toString());
         while (matcher.find()) {
             String matchedText = matcher.group();
-            if (isWhitespaceOnlyMatch(matchedText)) {
-                continue;
+            int matchStart = matcher.start();
+            // Inferred separators allow a regex to cross distinct runs, but a
+            // separator with no source glyph must not become a leading segment.
+            while (matchStart < matcher.end()
+                    && Character.isWhitespace(fullText.charAt(matchStart))
+                    && !isSourceCharacter(spans, matchStart)) {
+                matchStart++;
             }
-            TextFragment match = buildMatchFragment(matchedText, spans, matcher.start(), matchedText.length(), page);
+            if (matchStart != matcher.start()) {
+                if (matchStart == matcher.end()) continue;
+                matchedText = fullText.substring(matchStart, matcher.end());
+            }
+            if (isWhitespaceOnlyMatch(matchedText)) {
+                int[] range = sourceWhitespaceRange(spans, matchStart, matcher.end());
+                if (range == null) continue;
+                matchStart = range[0];
+                matchedText = fullText.substring(range[0], range[1]);
+            }
+            TextFragment match = buildMatchFragment(matchedText, spans, matchStart, matchedText.length(), page);
             if (shouldIncludeMatch(match, page, areaFilter) && !containsEquivalentMatch(match)) {
                 textFragments.add(match);
             }
         }
     }
 
+    private static boolean isSourceCharacter(List<FragmentSpan> spans, int offset) {
+        for (FragmentSpan span : spans) {
+            if (offset < span.start) return false;
+            if (offset < span.end) return true;
+        }
+        return false;
+    }
+
     /**
      * A regex such as {@code [a-zA-Z0-9 ]+} that permits spaces can match a
      * lone synthetic separator space that {@link #buildSpans} inserts between
      * two non-adjacent runs (e.g. between punctuation-only watermarks drawn at
-     * very different x positions). Such whitespace-only matches carry no
-     * searchable content and are not surfaced by Aspose, so they are skipped
-     * (PDFNET_47103). A genuinely EMPTY (zero-width) match is NOT skipped:
+     * very different x positions). Matches containing only such inferred
+     * separators are skipped (PDFNET_47103); whitespace backed by source
+     * operators remains searchable. A genuinely EMPTY match is NOT skipped:
      * .NET Regex.Matches surfaces zero-length matches (e.g. a lazy prefix with
      * a lookahead, {@code (.{0,50}?)(?=Reviewed by)}) and Aspose returns them
      * as empty fragments (PDFNET_42073) — only our synthetic separator space
@@ -497,6 +680,20 @@ public class TextFragmentAbsorber extends TextAbsorber {
      */
     private static boolean isWhitespaceOnlyMatch(String matchedText) {
         return matchedText == null || (!matchedText.isEmpty() && matchedText.trim().isEmpty());
+    }
+
+    /** Keeps real whitespace glyphs searchable while ignoring inferred separators. */
+    private static int[] sourceWhitespaceRange(List<FragmentSpan> spans, int start, int end) {
+        int first = -1;
+        int last = -1;
+        for (FragmentSpan span : spans) {
+            if (span.end <= start || span.start >= end || span.fragment.getSourceOperatorIndex() < 0) continue;
+            int from = Math.max(start, span.start);
+            int to = Math.min(end, span.end);
+            if (first < 0) first = from;
+            last = to;
+        }
+        return first < 0 ? null : new int[] {first, last};
     }
 
     private boolean isSingleCharacterWordPattern() {
@@ -605,49 +802,6 @@ public class TextFragmentAbsorber extends TextAbsorber {
         return a == null ? b == null : a.equals(b);
     }
 
-    private List<TextFragment> normalizeVisibleFragments(List<TextFragment> fragments) {
-        if (fragments == null || fragments.isEmpty()) {
-            return fragments;
-        }
-        List<TextFragment> normalized = new ArrayList<>(fragments.size());
-        for (int i = 0; i < fragments.size(); i++) {
-            TextFragment previous = i > 0 ? fragments.get(i - 1) : null;
-            TextFragment current = fragments.get(i);
-            TextFragment next = i + 1 < fragments.size() ? fragments.get(i + 1) : null;
-            if (isWrapArtifactBlank(previous, current, next)) {
-                continue;
-            }
-            normalized.add(current);
-        }
-        return normalized;
-    }
-
-    private boolean isWrapArtifactBlank(TextFragment previous, TextFragment current, TextFragment next) {
-        if (previous == null || current == null || next == null) {
-            return false;
-        }
-        String text = current.getText();
-        if (text == null || !text.trim().isEmpty()) {
-            return false;
-        }
-        Position previousPos = previous.getPosition();
-        Position currentPos = current.getPosition();
-        Position nextPos = next.getPosition();
-        if (previousPos == null || currentPos == null || nextPos == null) {
-            return false;
-        }
-        if (previous.getText() != null && previous.getText().trim().isEmpty()
-                && Math.abs(previousPos.getYIndent() - currentPos.getYIndent()) <= 1.0) {
-            return true;
-        }
-        if (Math.abs(previousPos.getYIndent() - currentPos.getYIndent()) > 0.75
-                || Math.abs(nextPos.getYIndent() - currentPos.getYIndent()) > 0.75) {
-            return false;
-        }
-        return nextPos.getXIndent() + 10.0 < currentPos.getXIndent()
-                && currentPos.getXIndent() > previousPos.getXIndent();
-    }
-
     private void searchAnnotations(Page page, Rectangle areaFilter, boolean regex) {
         for (Annotation annotation : page.getAnnotations()) {
             String contents = annotation.getContents();
@@ -714,6 +868,10 @@ public class TextFragmentAbsorber extends TextAbsorber {
     }
 
     private List<FragmentSpan> buildSpans(List<TextFragment> fragments, StringBuilder out) {
+        return buildSpans(fragments, out, "\n");
+    }
+
+    private List<FragmentSpan> buildSpans(List<TextFragment> fragments, StringBuilder out, String pageSeparator) {
         List<FragmentSpan> spans = new ArrayList<>(fragments.size());
         // On a /Rotate 90|270 page the reading direction runs along the
         // unrotated Y axis: fragments of one visual line share X and advance
@@ -734,11 +892,21 @@ public class TextFragmentAbsorber extends TextAbsorber {
             double y = rotated ? rawX : rawY;
             double x = !rotated ? rawX : (spanPageRotation == 90 ? rawY : -rawY);
             Rectangle rect = fragment.getRectangle();
-            if (out.length() > 0 && !shouldKeepAdjacent(lastFragment, lastRect, fragment, rect)
+            if (out.length() > 0 && lastFragment != null && lastFragment.getPage() != fragment.getPage()) {
+                // Page coordinates are independent even when their positions coincide.
+                out.append(pageSeparator);
+            } else if (out.length() > 0 && !shouldKeepAdjacent(lastFragment, lastRect, fragment, rect)
                     && !Double.isNaN(y) && !Double.isNaN(lastY)) {
                 if (Math.abs(y - lastY) > 1.0) {
                     out.append('\n');
-                } else if (!Double.isNaN(x) && !Double.isNaN(lastEndX) && x > lastEndX + 1.0) {
+                // Text-showing operators can return to an earlier column
+                // (ISO 32000-1, section 9.4.3); separate non-adjacent runs.
+                } else if (!Double.isNaN(x) && !Double.isNaN(lastEndX)
+                        && (x > lastEndX + 1.0 || (!rotated && lastRect != null && rect != null
+                            && rect.getURX() + 1.0 < lastRect.getLLX()))
+                        && !Character.isWhitespace(out.charAt(out.length() - 1))
+                        && (fragment.getText().isEmpty()
+                            || !Character.isWhitespace(fragment.getText().charAt(0)))) {
                     out.append(' ');
                 }
             }
@@ -818,14 +986,14 @@ public class TextFragmentAbsorber extends TextAbsorber {
         List<FragmentSpan> spans = buildSpans(fragments, fullText);
         boolean caseSensitive = textSearchOptions == null || textSearchOptions.isCaseSensitive();
         String haystack = fullText.toString();
-        String needle = searchPhrase;
+        String needle = searchPhrase.replace("\r\n", "\n");
         if (!caseSensitive) {
             haystack = haystack.toLowerCase(Locale.ROOT);
             needle = needle.toLowerCase(Locale.ROOT);
         }
         int idx = 0;
         while ((idx = haystack.indexOf(needle, idx)) >= 0) {
-            String matchedText = fullText.substring(idx, Math.min(fullText.length(), idx + searchPhrase.length()));
+            String matchedText = fullText.substring(idx, Math.min(fullText.length(), idx + needle.length()));
             TextFragment match = buildDocumentMatchFragment(matchedText, spans, idx, matchedText.length(), document);
             textFragments.add(match);
             idx += Math.max(1, needle.length());
@@ -841,10 +1009,14 @@ public class TextFragmentAbsorber extends TextAbsorber {
         Matcher matcher = pattern.matcher(fullText.toString());
         while (matcher.find()) {
             String matchedText = matcher.group();
+            int matchStart = matcher.start();
             if (isWhitespaceOnlyMatch(matchedText)) {
-                continue;
+                int[] range = sourceWhitespaceRange(spans, matchStart, matcher.end());
+                if (range == null) continue;
+                matchStart = range[0];
+                matchedText = fullText.substring(range[0], range[1]);
             }
-            TextFragment match = buildDocumentMatchFragment(matchedText, spans, matcher.start(), matchedText.length(), document);
+            TextFragment match = buildDocumentMatchFragment(matchedText, spans, matchStart, matchedText.length(), document);
             textFragments.add(match);
         }
     }
@@ -961,8 +1133,11 @@ public class TextFragmentAbsorber extends TextAbsorber {
 
         Rectangle unionRect = null;
         Position firstPosition = null;
-        int remaining = len;
         int currentIdx = idx;
+        int matchEnd = idx + len;
+        List<TextFragment> replacementParts = new ArrayList<>();
+        boolean safeReplacementParts = true;
+        boolean compositePartialRequiresProof = false;
 
         TextFragment firstSource = participatingSpans.get(0).fragment;
         TextFragment lastSource = participatingSpans.get(participatingSpans.size() - 1).fragment;
@@ -981,14 +1156,54 @@ public class TextFragmentAbsorber extends TextAbsorber {
 
         for (FragmentSpan participatingSpan : participatingSpans) {
             TextFragment source = participatingSpan.fragment;
-            int localStart = Math.max(0, currentIdx - participatingSpan.start);
-            int available = Math.max(0, source.getText().length() - localStart);
-            int take = Math.min(remaining, available);
+            int start = Math.max(idx, participatingSpan.start);
+            int end = Math.min(matchEnd, participatingSpan.end);
+            if (start > currentIdx) {
+                // Synthetic whitespace belongs to the matched text even though
+                // it has no corresponding PDF text operator or source rectangle.
+                match.addSegment(new TextSegment(phrase.substring(currentIdx - idx, start - idx)));
+            }
+            int localStart = start - participatingSpan.start;
+            int take = end - start;
             if (take <= 0) {
                 continue;
             }
 
             String segmentText = source.getText().substring(localStart, localStart + take);
+            if (source.getSourceFont() != null && source.getSourceFont().isComposite()
+                    && (localStart != 0 || take != source.getText().length())) {
+                compositePartialRequiresProof = true;
+            }
+            // Preserve each source fragment's own operator collection and font.
+            // A match can cross differently encoded operators or Form XObjects;
+            // its Unicode length is not generally a byte count (ISO 32000-1
+            // §§9.4.3, 9.7). A partial Identity-H match is only edited after
+            // TextFragment has verified its code boundaries and surrounding runs.
+            if (source.getSourceOperatorIndex() < 0 || source.getSourceOperators() == null
+                    || (source.getSourceFont() != null && source.getSourceFont().isComposite()
+                        && (source.getLastSourceOperatorIndex() > source.getSourceOperatorIndex()
+                            || ((localStart != 0 || take != source.getText().length())
+                                && (!(source.getSourceFont() instanceof org.aspose.pdf.engine.font.Type0Font)
+                                    || !"Identity-H".equals(((org.aspose.pdf.engine.font.Type0Font)
+                                            source.getSourceFont()).getEncodingName())))))) {
+                safeReplacementParts = false;
+            } else {
+                TextFragment part = new TextFragment(segmentText);
+                part.setPage(source.getPage() != null ? source.getPage() : page);
+                part.setSourceOperatorIndex(source.getSourceOperatorIndex());
+                part.setLastSourceOperatorIndex(source.getLastSourceOperatorIndex());
+                part.setSourceOperator(source.getSourceOperator());
+                part.setLastSourceOperator(source.getLastSourceOperator());
+                part.setSourceFontName(source.getSourceFontName());
+                part.setSourceFont(source.getSourceFont());
+                part.setSourceTfSize(source.getSourceTfSize());
+                part.setSourceTextStart(source.getSourceTextStart() + localStart);
+                part.setSourceTextLength(take);
+                part.setSourceOperators(source.getSourceOperators());
+                part.setSourceContentStream(source.getSourceContentStream());
+                part.setSourceResources(source.getSourceResources());
+                replacementParts.add(part);
+            }
             Rectangle segmentRect = computeSubstringRectangle(source, localStart, take, segmentText);
             Position segmentPosition = segmentRect != null
                     ? new Position(segmentRect.getLLX(), segmentRect.getLLY())
@@ -1010,15 +1225,22 @@ public class TextFragmentAbsorber extends TextAbsorber {
                 unionRect = unionRect == null ? effectiveRect : union(unionRect, effectiveRect);
             }
 
-            remaining -= take;
-            currentIdx += take;
-            if (remaining <= 0) {
+            currentIdx = end;
+            if (currentIdx >= matchEnd) {
                 break;
             }
         }
 
+        if (currentIdx < matchEnd) {
+            match.addSegment(new TextSegment(phrase.substring(currentIdx - idx)));
+        }
+
         if (match.getSegments().isEmpty()) {
             match.addSegment(new TextSegment(phrase));
+        }
+        if (safeReplacementParts && replacementParts.size() > 1) {
+            match.setReplacementSourceParts(replacementParts);
+            match.setReplacementPartsRequireProof(compositePartialRequiresProof);
         }
         // The match's primary state is the first source's — route setFontSize
         // into the match's source-op write-back (PDFNEWNET-30639).
@@ -1184,6 +1406,65 @@ public class TextFragmentAbsorber extends TextAbsorber {
                 && y >= area.getLLY() && y <= area.getURY();
     }
 
+    private Rectangle searchAreaInPageSpace(Page page, Rectangle area) {
+        if (area == null || page == null) {
+            return area;
+        }
+        Rectangle box = page.getCropBox();
+        if (box == null) {
+            return area;
+        }
+        // ISO 32000-1 §7.7.3.3: /Rotate turns the crop box for display.
+        // Search rectangles are in displayed page coordinates, while extracted
+        // text geometry and its source operators use default user space.
+        switch ((page.getRotate() % 360 + 360) % 360) {
+            case 90:
+                return new Rectangle(box.getURX() - area.getURY(), box.getLLY() + area.getLLX(),
+                        box.getURX() - area.getLLY(), box.getLLY() + area.getURX());
+            case 180:
+                return new Rectangle(box.getURX() - area.getURX(), box.getURY() - area.getURY(),
+                        box.getURX() - area.getLLX(), box.getURY() - area.getLLY());
+            case 270:
+                return new Rectangle(box.getLLX() + area.getLLY(), box.getURY() - area.getURX(),
+                        box.getLLX() + area.getURY(), box.getURY() - area.getLLX());
+            default:
+                return area;
+        }
+    }
+
+    private TextFragment clipFragmentToArea(TextFragment fragment, Page page, Rectangle area) {
+        Rectangle bounds = fragment.getRectangle();
+        String text = fragment.getText();
+        if (bounds == null || text == null || text.isEmpty()) {
+            return isInArea(fragment, area) ? fragment : null;
+        }
+        if (isInArea(fragment, area)) {
+            return fragment;
+        }
+        if (!intersects(bounds, area)) {
+            return null;
+        }
+        int first = -1;
+        int last = -1;
+        boolean vertical = bounds.getHeight() > bounds.getWidth() * 3.0;
+        for (int i = 0; i < text.length(); i++) {
+            Rectangle character = computeSubstringRectangle(fragment, i, 1, text.substring(i, i + 1));
+            // A glyph may straddle the search boundary; include it when its
+            // centre lies inside, rather than discarding the entire glyph.
+            boolean inside = vertical
+                    ? (character.getLLY() + character.getURY()) / 2 >= area.getLLY()
+                            && (character.getLLY() + character.getURY()) / 2 <= area.getURY()
+                    : (character.getLLX() + character.getURX()) / 2 >= area.getLLX()
+                            && (character.getLLX() + character.getURX()) / 2 <= area.getURX();
+            if (inside) {
+                if (first < 0) first = i;
+                last = i + 1;
+            }
+        }
+        return first < 0 ? null : buildSingleSpanMatch(text.substring(first, last), fragment,
+                first, last - first, page);
+    }
+
     private boolean shouldIncludeMatch(TextFragment fragment, Page page, Rectangle areaFilter) {
         if (areaFilter != null && !isInArea(fragment, areaFilter)) {
             return false;
@@ -1198,7 +1479,8 @@ public class TextFragmentAbsorber extends TextAbsorber {
         if (textSearchOptions != null && textSearchOptions.getExcludeRectangles() != null
                 && fragment.getRectangle() != null) {
             for (Rectangle excluded : textSearchOptions.getExcludeRectangles()) {
-                if (excluded != null && intersects(fragment.getRectangle(), excluded)) {
+                Rectangle pageExcluded = searchAreaInPageSpace(page, excluded);
+                if (pageExcluded != null && intersects(fragment.getRectangle(), pageExcluded)) {
                     return false;
                 }
             }

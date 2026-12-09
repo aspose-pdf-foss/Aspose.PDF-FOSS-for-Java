@@ -118,6 +118,19 @@ public class FormFieldRoundTripTest {
     }
 
     @Test
+    public void disabledHtmlInputIsReadOnlyInSdm() throws Exception {
+        SdmDocument d = new HtmlSdmReader().read("<input disabled name='disabledField' value='x'>"
+                + "<input name='editableField' value='y'>", null, null);
+        List<FormField> fields = fieldsOf(d);
+        assertTrue(byName(fields, "disabledField").isReadOnly());
+        assertFalse(byName(fields, "editableField").isReadOnly());
+        try (Document doc = new SdmPdfLayout().render(d, null).getDocument()) {
+            assertTrue(doc.getForm().get("disabledField").isReadOnly());
+            assertFalse(doc.getForm().get("editableField").isReadOnly());
+        }
+    }
+
+    @Test
     public void readerParsesTextareaRadioAndListbox() {
         SdmDocument d = new HtmlSdmReader().read("<html><body>"
                 + "<textarea name=\"notes\" readonly style=\"width:100pt;height:40pt\">line</textarea>"
@@ -158,6 +171,105 @@ public class FormFieldRoundTripTest {
         assertTrue(names.contains("payname"), "text field name survives: " + names);
         assertTrue(names.contains("agree"), "checkbox name survives");
         assertTrue(names.contains("state"), "combo name survives");
+    }
+
+    @Test
+    public void htmlNestedControlsSurviveDocumentRoundTrip() throws Exception {
+        String html = "<html><body><form><p>Label <input value='first'/></p>"
+                + "<p><label>Choice <input type='checkbox' name='choice' checked/></label>"
+                + "<label>Other <input type='checkbox' name='choice'/></label></p>"
+                + "<p><textarea name='notes'>hello</textarea></p>"
+                + "<input type='hidden' name='secret' value='ignored'/></form></body></html>";
+        byte[] bytes = html.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try (Document doc = new Document(new java.io.ByteArrayInputStream(bytes), new org.aspose.pdf.HtmlLoadOptions())) {
+            assertEquals(4, doc.getForm().getFields().length, "all visible controls become fields");
+            java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream();
+            doc.save(output);
+            try (Document reopened = new Document(new java.io.ByteArrayInputStream(output.toByteArray()))) {
+                org.aspose.pdf.forms.Field[] fields = reopened.getForm().getFields();
+                assertEquals(4, fields.length);
+                assertEquals(4, java.util.Arrays.stream(fields).map(org.aspose.pdf.forms.Field::getFullName)
+                        .distinct().count());
+                TextBoxField notes = (TextBoxField) reopened.getForm().get("notes");
+                assertTrue(notes.isMultiline());
+                assertEquals("hello", notes.getValue());
+            }
+        }
+    }
+
+    @Test
+    public void htmlRadioOptionsRemainASelectedGroupAfterReopening() throws Exception {
+        String html = "<html><body><form><p>"
+                + "<input type='radio' name='color' value='red'/>Red"
+                + "<input type='radio' name='color' value='blue' checked/>Blue"
+                + "<input type='checkbox' name='agree' checked/>Agree"
+                + "</p></form></body></html>";
+        byte[] bytes = html.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream();
+        try (Document doc = new Document(new java.io.ByteArrayInputStream(bytes), new org.aspose.pdf.HtmlLoadOptions())) {
+            doc.save(output);
+        }
+        try (Document doc = new Document(new java.io.ByteArrayInputStream(output.toByteArray()))) {
+            assertEquals(2, doc.getForm().getFields().length);
+            org.aspose.pdf.forms.RadioButtonField group =
+                    (org.aspose.pdf.forms.RadioButtonField) doc.getForm().get("color");
+            assertEquals(2, group.getOptions().size());
+            assertEquals("blue", group.getValue());
+            assertEquals(1, group.getSelected());
+            assertTrue(((CheckboxField) doc.getForm().get("agree")).isChecked());
+        }
+    }
+
+    @Test
+    public void radioGroupsWithSameNameInDifferentFormsStayIndependent() throws Exception {
+        String html = "<html><body><form id='first'><input type='radio' name='choice' value='a' checked/>"
+                + "</form><form id='second'><input type='radio' name='choice' value='b' checked/>"
+                + "</form><input form='first' type='radio' name='choice' value='c'/></body></html>";
+        try (Document doc = new Document(new java.io.ByteArrayInputStream(
+                html.getBytes(java.nio.charset.StandardCharsets.UTF_8)), new org.aspose.pdf.HtmlLoadOptions())) {
+            org.aspose.pdf.forms.RadioButtonField first =
+                    (org.aspose.pdf.forms.RadioButtonField) doc.getForm().get("choice");
+            org.aspose.pdf.forms.RadioButtonField second =
+                    (org.aspose.pdf.forms.RadioButtonField) doc.getForm().get("choice_2");
+            assertEquals(2, first.getOptions().size());
+            assertEquals("a", first.getValue());
+            assertEquals(1, second.getOptions().size());
+            assertEquals("b", second.getValue());
+        }
+    }
+
+    @Test
+    public void radioGroupCanSpanPages() throws Exception {
+        String html = "<html><body><form><input type='radio' name='choice' value='a'/>"
+                + "<div style='page-break-before:always'><input type='radio' name='choice' value='b' checked/>"
+                + "</div></form></body></html>";
+        try (Document doc = new Document(new java.io.ByteArrayInputStream(
+                html.getBytes(java.nio.charset.StandardCharsets.UTF_8)), new org.aspose.pdf.HtmlLoadOptions())) {
+            assertEquals(2, doc.getPages().size());
+            org.aspose.pdf.forms.RadioButtonField radio =
+                    (org.aspose.pdf.forms.RadioButtonField) doc.getForm().get("choice");
+            assertEquals(2, radio.getOptions().size());
+            assertEquals("b", radio.getValue());
+            assertEquals(1, doc.getPages().get(1).getAnnotations().size());
+            assertEquals(1, doc.getPages().get(2).getAnnotations().size());
+            radio.setSelected(0);
+            assertEquals("a", radio.getValue());
+            assertEquals("a", doc.getPages().get(1).getAnnotations().get(1)
+                    .getPdfDictionary().getNameAsString("AS"));
+            assertEquals("Off", doc.getPages().get(2).getAnnotations().get(1)
+                    .getPdfDictionary().getNameAsString("AS"));
+            java.io.ByteArrayOutputStream saved = new java.io.ByteArrayOutputStream();
+            doc.save(saved);
+            try (Document reopened = new Document(new java.io.ByteArrayInputStream(saved.toByteArray()))) {
+                org.aspose.pdf.forms.RadioButtonField savedRadio =
+                        (org.aspose.pdf.forms.RadioButtonField) reopened.getForm().get("choice");
+                assertEquals("a", savedRadio.getValue());
+                assertEquals("a", reopened.getPages().get(1).getAnnotations().get(1)
+                        .getPdfDictionary().getNameAsString("AS"));
+                assertEquals("Off", reopened.getPages().get(2).getAnnotations().get(1)
+                        .getPdfDictionary().getNameAsString("AS"));
+            }
+        }
     }
 
     private static FormField byName(List<FormField> fields, String name) {

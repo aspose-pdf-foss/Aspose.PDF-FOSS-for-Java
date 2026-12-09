@@ -56,6 +56,7 @@ public class PdfExtractor implements Closeable {
     private final List<byte[]> extractedImages = new ArrayList<>();
     private final List<String> extractedPageTexts = new ArrayList<>();
     private final List<FileSpecification> extractedAttachments = new ArrayList<>();
+    private boolean attachmentsLoaded;
     private int imageIndex = -1;
     private int pageTextIndex = -1;
     private int attachmentIndex = -1;
@@ -273,19 +274,19 @@ public class PdfExtractor implements Closeable {
         this.outputEncoding = encoding != null ? encoding : StandardCharsets.UTF_16LE;
         extractedPageTexts.clear();
         pageTextIndex = -1;
-        TextAbsorber documentAbsorber = new TextAbsorber(createTextExtractionOptions());
-        documentAbsorber.setTextSearchOptions(getTextSearchOptions());
+        StringBuilder documentText = new StringBuilder();
         PageCollection pages = document.getPages();
         int end = Math.min(endPage, pages.getCount());
         for (int i = startPage; i <= end; i++) {
             Page page = pages.get(i);
-            page.accept(documentAbsorber);
             TextAbsorber pageAbsorber = new TextAbsorber(createTextExtractionOptions());
             pageAbsorber.setTextSearchOptions(getTextSearchOptions());
             page.accept(pageAbsorber);
-            extractedPageTexts.add(normalizeExtractedText(pageAbsorber.getText()));
+            String pageText = pageAbsorber.getText();
+            documentText.append(pageText);
+            extractedPageTexts.add(normalizeExtractedText(pageText));
         }
-        this.extractedText = normalizeExtractedText(documentAbsorber.getText());
+        this.extractedText = normalizeExtractedText(documentText.toString());
         this.bidi = containsBidiText(this.extractedText);
     }
 
@@ -403,6 +404,7 @@ public class PdfExtractor implements Closeable {
      * Prepares attachment extraction for all embedded files.
      */
     public void extractAttachment() {
+        attachmentsLoaded = false;
         ensureAttachmentsLoaded();
         attachmentIndex = -1;
     }
@@ -413,6 +415,7 @@ public class PdfExtractor implements Closeable {
      * @param name attachment key or file name
      */
     public void extractAttachment(String name) {
+        attachmentsLoaded = false;
         ensureAttachmentsLoaded();
         attachmentIndex = -1;
         if (name == null || name.isEmpty()) {
@@ -437,6 +440,23 @@ public class PdfExtractor implements Closeable {
             names.add(spec.getName());
         }
         return Collections.unmodifiableList(names);
+    }
+
+    /**
+     * Returns the prepared attachments as independent in-memory output streams.
+     * The streams are ordered consistently with {@link #getAttachNames()}.
+     * @return one stream per prepared attachment
+     * @throws IOException if an attachment cannot be read
+     */
+    public ByteArrayOutputStream[] getAttachment() throws IOException {
+        ensureAttachmentsLoaded();
+        ByteArrayOutputStream[] result = new ByteArrayOutputStream[extractedAttachments.size()];
+        for (int i = 0; i < result.length; i++) {
+            byte[] data = safeAttachmentData(extractedAttachments.get(i));
+            result[i] = new ByteArrayOutputStream(data.length);
+            result[i].write(data);
+        }
+        return result;
     }
 
     /**
@@ -476,6 +496,7 @@ public class PdfExtractor implements Closeable {
         if (document == null) throw new IllegalStateException("No document bound");
         extractedImages.clear();
         imageIndex = -1;
+        Set<org.aspose.pdf.engine.pdfobjects.PdfObjectKey> seenResources = new java.util.HashSet<>();
         PageCollection pages = document.getPages();
         int end = Math.min(endPage, pages.getCount());
         for (int i = startPage; i <= end; i++) {
@@ -488,6 +509,10 @@ public class PdfExtractor implements Closeable {
             for (int j = 1; j <= images.getCount(); j++) {
                 try {
                     XImage img = images.get(j);
+                    if (extractImageMode == ExtractImageMode.ResourcesDefined && img.getPdfStream() != null) {
+                        org.aspose.pdf.engine.pdfobjects.PdfObjectKey key = img.getPdfStream().getObjectKey();
+                        if (key != null && !seenResources.add(key)) continue;
+                    }
                     if (extractImageMode == ExtractImageMode.ActuallyUsed) {
                         String name = img.getName();
                         if (name == null || !actuallyUsed.contains(name)) {
@@ -596,6 +621,7 @@ public class PdfExtractor implements Closeable {
         extractedImages.clear();
         extractedPageTexts.clear();
         extractedAttachments.clear();
+        attachmentsLoaded = false;
         imageIndex = -1;
         pageTextIndex = -1;
         attachmentIndex = -1;
@@ -643,10 +669,13 @@ public class PdfExtractor implements Closeable {
     }
 
     private void ensureAttachmentsLoaded() {
-        extractedAttachments.clear();
         if (document == null) {
+            extractedAttachments.clear();
+            attachmentsLoaded = false;
             return;
         }
+        if (attachmentsLoaded) return;
+        extractedAttachments.clear();
         Map<String, FileSpecification> attachments = new LinkedHashMap<>();
         EmbeddedFileCollection files = document.getEmbeddedFiles();
         for (int i = 1; i <= files.getCount(); i++) {
@@ -670,6 +699,7 @@ public class PdfExtractor implements Closeable {
             LOG.log(Level.FINE, "Failed to scan file attachment annotations", e);
         }
         extractedAttachments.addAll(attachments.values());
+        attachmentsLoaded = true;
     }
 
     private PdfBase resolveRef(PdfBase value) {

@@ -40,6 +40,8 @@ public class PdfFileStamp implements AutoCloseable {
     private final List<PendingStamp> stamps = new ArrayList<>();
     private final List<Document> auxiliaryDocuments = new ArrayList<>();
     private int stampId;
+    private float pageNumberRotation;
+    private int startingNumber = 1;
     /** Output stream supplied via {@link #PdfFileStamp(InputStream, OutputStream)};
      *  {@link #close()} writes the finished PDF here when set. */
     private OutputStream pendingOutputStream;
@@ -97,6 +99,53 @@ public class PdfFileStamp implements AutoCloseable {
      */
     public void setInputFile(String inputFile) {
         bindPdf(inputFile);
+    }
+
+    /**
+     * Binds the input stream to the facade.
+     * @param inputStream PDF data to read
+     */
+    public void setInputStream(InputStream inputStream) {
+        bindPdf(inputStream);
+    }
+
+    /**
+     * Sets the output file written when this facade closes.
+     * @param outputFile destination PDF path
+     */
+    public void setOutputFile(String outputFile) {
+        this.pendingOutputFile = outputFile;
+        this.pendingOutputStream = null;
+    }
+
+    /**
+     * Sets the caller-owned output stream written when this facade closes.
+     * @param outputStream destination PDF stream
+     */
+    public void setOutputStream(OutputStream outputStream) {
+        this.pendingOutputStream = outputStream;
+        this.pendingOutputFile = null;
+    }
+
+    /** Returns the first page width in points, or 595 when no page is bound. */
+    public float getPageWidth() {
+        return pageDimension(true);
+    }
+
+    /** Returns the first page height in points, or 842 when no page is bound. */
+    public float getPageHeight() {
+        return pageDimension(false);
+    }
+
+    private float pageDimension(boolean width) {
+        if (document == null) return width ? 595 : 842;
+        try {
+            if (document.getPages().getCount() == 0) return width ? 595 : 842;
+            org.aspose.pdf.Rectangle rect = document.getPages().get(1).getRect();
+            return (float) (width ? rect.getWidth() : rect.getHeight());
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot read the first page size", e);
+        }
     }
 
     /**
@@ -258,12 +307,22 @@ public class PdfFileStamp implements AutoCloseable {
      * @param bottomMargin the bottom margin in points
      */
     public void addFooter(String imageFile, float bottomMargin) {
-        Stamp stamp = new Stamp();
-        stamp.bindImage(imageFile);
-        stamp.setOrigin(0, bottomMargin);
-        stamp.setPageNumber(0);
-        stamp.setStampId(stampId);
-        addStamp(stamp);
+        addFooter(imageFile, bottomMargin, 0, 0);
+    }
+
+    /** Adds an image footer from a file with left and right margins. */
+    public void addFooter(String imageFile, float bottomMargin, float leftMargin, float rightMargin) {
+        addEdgeImageFile(imageFile, bottomMargin, leftMargin, rightMargin, false);
+    }
+
+    /** Adds an image footer from a stream. */
+    public void addFooter(InputStream imageStream, float bottomMargin) {
+        addFooter(imageStream, bottomMargin, 0, 0);
+    }
+
+    /** Adds an image footer from a stream with left and right margins. */
+    public void addFooter(InputStream imageStream, float bottomMargin, float leftMargin, float rightMargin) {
+        addEdgeImageStream(imageStream, bottomMargin, leftMargin, rightMargin, false);
     }
 
     /**
@@ -273,13 +332,18 @@ public class PdfFileStamp implements AutoCloseable {
      * @param topMargin the top margin in points
      */
     public void addHeader(FormattedText headerText, float topMargin) {
+        addHeader(headerText, topMargin, 0, 0);
+    }
+
+    /** Adds a text header with left and right margins. */
+    public void addHeader(FormattedText headerText, float topMargin, float leftMargin, float rightMargin) {
         ensureDocumentBound();
         if (document == null) {
             return;
         }
         Stamp stamp = new Stamp();
         stamp.bindLogo(headerText);
-        stamp.setOrigin(0, resolveHeaderY(topMargin));
+        stamp.setOrigin(leftMargin, resolveHeaderY(topMargin));
         stamp.setHorizontalAlignment(org.aspose.pdf.HorizontalAlignment.Center);
         stamp.setPageNumber(0);
         stamp.setStampId(stampId);
@@ -293,17 +357,61 @@ public class PdfFileStamp implements AutoCloseable {
      * @param topMargin the top margin in points
      */
     public void addHeader(String imageFile, float topMargin) {
-        ensureDocumentBound();
-        if (document == null) {
-            return;
+        addHeader(imageFile, topMargin, 0, 0);
+    }
+
+    /** Adds an image header from a file with left and right margins. */
+    public void addHeader(String imageFile, float topMargin, float leftMargin, float rightMargin) {
+        addEdgeImageFile(imageFile, topMargin, leftMargin, rightMargin, true);
+    }
+
+    /** Adds an image header from a stream. */
+    public void addHeader(InputStream imageStream, float topMargin) {
+        addHeader(imageStream, topMargin, 0, 0);
+    }
+
+    /** Adds an image header from a stream with left and right margins. */
+    public void addHeader(InputStream imageStream, float topMargin, float leftMargin, float rightMargin) {
+        addEdgeImageStream(imageStream, topMargin, leftMargin, rightMargin, true);
+    }
+
+    private void addEdgeImageFile(String imageFile, float margin, float left, float right, boolean header) {
+        if (imageFile == null) return;
+        try {
+            addEdgeImageBytes(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(imageFile)), margin, left, right, header);
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "Failed to read image header/footer: " + imageFile, e);
         }
-        Stamp stamp = new Stamp();
-        stamp.bindImage(imageFile);
-        stamp.setOrigin(0, resolveHeaderY(topMargin));
-        stamp.setHorizontalAlignment(org.aspose.pdf.HorizontalAlignment.Center);
-        stamp.setPageNumber(0);
-        stamp.setStampId(stampId);
-        addStamp(stamp);
+    }
+
+    private void addEdgeImageStream(InputStream stream, float margin, float left, float right, boolean header) {
+        if (stream == null) return;
+        try {
+            addEdgeImageBytes(stream.readAllBytes(), margin, left, right, header);
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "Failed to read image header/footer stream", e);
+        }
+    }
+
+    private void addEdgeImageBytes(byte[] bytes, float margin, float left, float right, boolean header) {
+        ensureDocumentBound();
+        if (document == null) return;
+        try {
+            java.awt.image.BufferedImage image = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(bytes));
+            if (image == null) throw new IOException("Unsupported image header/footer");
+            double width = image.getWidth(), height = image.getHeight();
+            for (int i = 1; i <= document.getPages().getCount(); i++) {
+                org.aspose.pdf.Rectangle box = document.getPages().get(i).getRect();
+                ImageStamp stamp = new ImageStamp(new java.io.ByteArrayInputStream(bytes));
+                stamp.setWidth(width); stamp.setHeight(height); stamp.setStampId(stampId);
+                stamp.setXIndent(box.getLLX() + left + (box.getWidth() - left - right - width) / 2);
+                stamp.setYIndent(header ? box.getURY() - margin - height : box.getLLY() + margin);
+                applyOneStamp(i, stamp);
+            }
+            totalStampCount++;
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "Failed to add image header/footer", e);
+        }
     }
 
     /**
@@ -324,7 +432,71 @@ public class PdfFileStamp implements AutoCloseable {
         // Page numbers are centered along the bottom of the page by default.
         stamp.setHorizontalAlignment(org.aspose.pdf.HorizontalAlignment.Center);
         stamp.setVerticalAlignment(org.aspose.pdf.VerticalAlignment.Bottom);
+        stamp.setBottomMargin(10);
+        stamp.setRotateAngle(pageNumberRotation);
         stamps.add(new PendingStamp(stamp, 0));
+        totalStampCount++;
+    }
+
+    /**
+     * Adds page numbers using the supplied format, where {@code #} is the page number.
+     * @param format page number format
+     */
+    public void addPageNumber(String format) {
+        if (format == null) throw new IllegalArgumentException("Page number format must not be null");
+        addPageNumber(new FormattedText(format, null, "Helvetica", null, false, 10));
+    }
+
+    /** Returns the number used for the first numbered page.
+     * @return the starting page number */
+    public int getStartingNumber() { return startingNumber; }
+
+    /** Sets the number used for the first numbered page. This also applies to
+     * page numbers already queued for output.
+     * @param startingNumber number for the first page */
+    public void setStartingNumber(int startingNumber) { this.startingNumber = startingNumber; }
+
+    /**
+     * Adds a page number at the given page coordinates.
+     * @param text formatted page-number text
+     * @param x horizontal coordinate in points
+     * @param y vertical coordinate in points
+     */
+    public void addPageNumber(FormattedText text, float x, float y) {
+        if (text == null) throw new IllegalArgumentException("Page number text must not be null");
+        if (!Float.isFinite(x) || !Float.isFinite(y)) throw new IllegalArgumentException("Coordinates must be finite");
+        addPageNumber(text);
+        org.aspose.pdf.Stamp stamp = stamps.get(stamps.size() - 1).stamp;
+        stamp.setHorizontalAlignment(org.aspose.pdf.HorizontalAlignment.None);
+        stamp.setVerticalAlignment(org.aspose.pdf.VerticalAlignment.None);
+        stamp.setBottomMargin(0);
+        stamp.setXIndent(x);
+        stamp.setYIndent(y);
+    }
+
+    /**
+     * Adds a page number at the given page coordinates.
+     * @param format page-number format
+     * @param x horizontal coordinate in points
+     * @param y vertical coordinate in points
+     */
+    public void addPageNumber(String format, float x, float y) {
+        if (format == null) throw new IllegalArgumentException("Page number format must not be null");
+        addPageNumber(new FormattedText(format, null, "Helvetica", null, false, 10), x, y);
+    }
+
+    /** Returns the rotation in degrees applied to subsequent page numbers. */
+    public float getPageNumberRotation() {
+        return pageNumberRotation;
+    }
+
+    /**
+     * Sets the rotation in degrees applied to subsequent page numbers.
+     * @param angle angle in degrees
+     */
+    public void setPageNumberRotation(float angle) {
+        if (!Float.isFinite(angle)) throw new IllegalArgumentException("Rotation must be finite");
+        pageNumberRotation = angle;
     }
 
     /**
@@ -487,6 +659,11 @@ public class PdfFileStamp implements AutoCloseable {
                 int n;
                 while ((n = imgStamp.getImageStream().read(buf)) >= 0) baos.write(buf, 0, n);
                 bytes = baos.toByteArray();
+                // A facade stamp may be applied to several pages. Keep a fresh
+                // in-memory stream for the next page after consuming the source.
+                if (bytes.length > 0) {
+                    imgStamp.setImageStream(new java.io.ByteArrayInputStream(bytes));
+                }
             }
             if (bytes != null && bytes.length > 0) {
                 double w = imgStamp.getWidth() > 0 ? imgStamp.getWidth() : 100;
@@ -516,19 +693,28 @@ public class PdfFileStamp implements AutoCloseable {
         // value would reuse the first page's cached form).
         if (stamp instanceof PageNumberStamp) {
             PageNumberStamp pns = (PageNumberStamp) stamp;
+            pns.setStartingNumber(startingNumber);
             int total = document.getPages().getCount();
             org.aspose.pdf.TextStamp perPage =
                     new org.aspose.pdf.TextStamp(pns.formatPageNumber(pageNumber - 1, total));
             perPage.setTextState(pns.getTextState());
+            double fontSize = pns.getTextState().getFontSize();
+            if (fontSize <= 0) fontSize = 12;
+            String fontName = pns.getTextState().getFontName();
+            perPage.setWidth(org.aspose.pdf.engine.layout.TextLayoutHelper.measureTextWidth(
+                    perPage.getValue(), fontName, fontSize));
             perPage.setStampId(pns.getStampId());
             perPage.setOpacity(pns.getOpacity());
             perPage.setZoom(pns.getZoom());
             perPage.setRotate(pns.getRotate());
+            perPage.setRotateAngle(pns.getRotateAngle());
             perPage.setHorizontalAlignment(pns.getHorizontalAlignment());
             perPage.setVerticalAlignment(pns.getVerticalAlignment());
             perPage.setLeftMargin(pns.getLeftMargin());
             perPage.setTopMargin(pns.getTopMargin());
             perPage.setBottomMargin(pns.getBottomMargin());
+            perPage.setXIndent(pns.getXIndent());
+            perPage.setYIndent(pns.getYIndent());
             page.addStamp(perPage);
             return;
         }

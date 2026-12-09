@@ -66,6 +66,7 @@ public class PdfPageRenderer {
      *  offscreen buffers for transparency-group compositing. */
     private int canvasPixelW;
     private int canvasPixelH;
+    private final java.util.Map<Graphics2D, BufferedImage> renderTargets = new java.util.IdentityHashMap<>();
 
     /** Optional-content groups hidden for this render (§8.11.4: the catalog's
      *  /OCProperties default configuration; in Acrobat-print-parity mode the
@@ -491,27 +492,29 @@ public class PdfPageRenderer {
         int rotation = ((page.getRotate() % 360) + 360) % 360;
         double displayW = (rotation == 90 || rotation == 270) ? pageH : pageW;
         double displayH = (rotation == 90 || rotation == 270) ? pageW : pageH;
+        // ISO 32000-1 Table 30: /UserUnit scales both axes of default user
+        // space. It is a page property, not an inheritable page-tree entry.
+        double userUnit = page.getPdfDictionary().getFloat("UserUnit", 1);
+        if (!Double.isFinite(userUnit) || userUnit <= 0) userUnit = 1;
 
         // Round (not ceil) — matches the reference renderers' raster sizing.
         // ceil made e.g. a 1232.45pt page 1712px instead of 1711px and the
         // half-pixel scale skew drifted every thin stroke vs the reference
         // (corpus 25716-2: constant ~2800px changed region on every page).
-        int pixelW = Math.max(1, (int) Math.floor(displayW * dpiX / 72.0 + 0.5));
-        int pixelH = Math.max(1, (int) Math.floor(displayH * dpiY / 72.0 + 0.5));
+        int pixelW = Math.max(1, (int) Math.floor(displayW * userUnit * dpiX / 72.0 + 0.5));
+        int pixelH = Math.max(1, (int) Math.floor(displayH * userUnit * dpiY / 72.0 + 0.5));
         this.canvasPixelW = pixelW;
         this.canvasPixelH = pixelH;
 
         BufferedImage image = new BufferedImage(pixelW, pixelH, BufferedImage.TYPE_INT_ARGB);
         Graphics2D g2d = image.createGraphics();
+        renderTargets.put(g2d, image);
 
-        // Rendering hints. Text anti-aliasing uses GASP (greyscale, font-driven)
-        // not LCD subpixel — Aspose's gold renderings quantise to ~33 grey
-        // levels (multiples of 32 brightness), which matches the GASP/greyscale
-        // path. LCD subpixel AA produces 256 distinct colours per text glyph
-        // and pushes pHash distance above threshold even when content is
-        // pixel-aligned identical.
+        // Use grayscale text antialiasing at all sizes. GASP may disable it
+        // according to the font's grid-fitting table, producing noticeably thin
+        // small text; LCD subpixel antialiasing introduces coloured fringes.
         g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-        g2d.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_GASP);
+        g2d.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
         g2d.setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON);
         // Smooth image scaling: the Java2D default (nearest neighbour) turns
         // downscaled scans into ragged strokes — corpus 25716-2 draws whole
@@ -521,7 +524,7 @@ public class PdfPageRenderer {
         // PDF coordinate system: origin at bottom-left; Java 2D: origin at top-left
         // Transform: flip Y axis and scale from user-space (72 DPI) to pixel space
         g2d.translate(0, pixelH);
-        g2d.scale(dpiX / 72.0, -dpiY / 72.0);
+        g2d.scale(userUnit * dpiX / 72.0, -userUnit * dpiY / 72.0);
 
         // Handle page rotation
         if (rotation != 0) {
@@ -598,6 +601,7 @@ public class PdfPageRenderer {
             LOG.warning(() -> "Error rendering annotations: " + e.getMessage());
         }
 
+        renderTargets.remove(g2d);
         g2d.dispose();
         if (transparentBackdrop) {
             // Impose the page-group result on the white medium (§11.4.7).
@@ -686,7 +690,10 @@ public class PdfPageRenderer {
         }
 
         org.aspose.pdf.engine.pdfobjects.PdfBase ap = resolveRef(annot.get("AP"));
-        if (!(ap instanceof org.aspose.pdf.engine.pdfobjects.PdfDictionary)) return;
+        if (!(ap instanceof org.aspose.pdf.engine.pdfobjects.PdfDictionary)) {
+            renderFreeTextWithoutAppearance(annot, g2d);
+            return;
+        }
         org.aspose.pdf.engine.pdfobjects.PdfBase n =
                 resolveRef(((org.aspose.pdf.engine.pdfobjects.PdfDictionary) ap).get("N"));
         // /N may be a stream (single appearance) or a dict keyed by AS state.
@@ -697,7 +704,10 @@ public class PdfPageRenderer {
                         .get(((org.aspose.pdf.engine.pdfobjects.PdfName) asName).getName()));
             }
         }
-        if (!(n instanceof org.aspose.pdf.engine.pdfobjects.PdfStream)) return;
+        if (!(n instanceof org.aspose.pdf.engine.pdfobjects.PdfStream)) {
+            renderFreeTextWithoutAppearance(annot, g2d);
+            return;
+        }
         org.aspose.pdf.engine.pdfobjects.PdfStream apStream =
                 (org.aspose.pdf.engine.pdfobjects.PdfStream) n;
 
@@ -779,6 +789,73 @@ public class PdfPageRenderer {
         } catch (Exception e) {
             LOG.fine(() -> "Annotation appearance render failed: " + e.getMessage());
         }
+    }
+
+    /**
+     * Paints empty FreeText annotations that have no appearance stream.
+     * ISO 32000-1, 12.5.5 permits viewers to construct an appearance when it is
+     * absent; for FreeText the annotation color is the background, while the
+     * default text appearance supplies the border color.
+     */
+    private void renderFreeTextWithoutAppearance(PdfDictionary annot, Graphics2D g2d) {
+        if (!"FreeText".equals(annot.getNameAsString("Subtype"))) return;
+        String contents = annot.getString("Contents");
+        if (contents != null && !contents.isEmpty()) return;
+        String da = annot.getString("DA");
+        if (da == null) return;
+        PdfBase rectValue = resolveRef(annot.get("Rect"));
+        if (!(rectValue instanceof PdfArray) || ((PdfArray) rectValue).size() != 4) return;
+        Rectangle rect = Rectangle.fromPdfArray((PdfArray) rectValue);
+        if (rect == null || rect.getWidth() <= 0 || rect.getHeight() <= 0) return;
+
+        double width = 1;
+        PdfBase borderStyle = resolveRef(annot.get("BS"));
+        if (borderStyle instanceof PdfDictionary) {
+            width = ((PdfDictionary) borderStyle).getFloat("W", 1);
+        } else {
+            PdfBase borderValue = resolveRef(annot.get("Border"));
+            if (borderValue instanceof PdfArray && ((PdfArray) borderValue).size() >= 3) {
+                width = ((PdfArray) borderValue).getFloat(2, 1);
+            }
+        }
+        if (!Double.isFinite(width) || width < 0) return;
+        org.aspose.pdf.Color stroke = org.aspose.pdf.annotations.DefaultAppearance
+                .fromString(da).getTextColor();
+        Graphics2D g = (Graphics2D) g2d.create();
+        try {
+            float opacity = Math.max(0, Math.min(1, annot.getFloat("CA", 1)));
+            g.setComposite(java.awt.AlphaComposite.getInstance(java.awt.AlphaComposite.SRC_OVER, opacity));
+            PdfBase colorValue = resolveRef(annot.get("C"));
+            if (colorValue instanceof PdfArray) {
+                PdfArray color = (PdfArray) colorValue;
+                org.aspose.pdf.Color bg = null;
+                if (color.size() == 1) bg = org.aspose.pdf.Color.fromGray(color.getFloat(0, 0));
+                else if (color.size() == 3) bg = org.aspose.pdf.Color.fromRgb(
+                        color.getFloat(0, 0), color.getFloat(1, 0), color.getFloat(2, 0));
+                else if (color.size() == 4) bg = org.aspose.pdf.Color.fromCmyk(
+                        color.getFloat(0, 0), color.getFloat(1, 0), color.getFloat(2, 0), color.getFloat(3, 0));
+                if (bg != null) {
+                    g.setColor(toAwtAnnotationColor(bg));
+                    g.fill(new java.awt.geom.Rectangle2D.Double(rect.getLLX(), rect.getLLY(),
+                            rect.getWidth(), rect.getHeight()));
+                }
+            }
+            if (width > 0 && stroke != null) {
+                double inset = width / 2;
+                g.setColor(toAwtAnnotationColor(stroke));
+                g.setStroke(new java.awt.BasicStroke((float) width));
+                g.draw(new java.awt.geom.Rectangle2D.Double(rect.getLLX() + inset, rect.getLLY() + inset,
+                        Math.max(0, rect.getWidth() - width), Math.max(0, rect.getHeight() - width)));
+            }
+        } finally {
+            g.dispose();
+        }
+    }
+
+    private static java.awt.Color toAwtAnnotationColor(org.aspose.pdf.Color color) {
+        return new java.awt.Color((float) Math.max(0, Math.min(1, color.getR())),
+                (float) Math.max(0, Math.min(1, color.getG())),
+                (float) Math.max(0, Math.min(1, color.getB())));
     }
 
     private static org.aspose.pdf.engine.pdfobjects.PdfBase resolveRef(
@@ -2087,6 +2164,12 @@ public class PdfPageRenderer {
     private void renderForm(Graphics2D g2d, GraphicsState state,
                             PdfStream stream, String name, Resources parentResources,
                             PDFParser parser, int formDepth) {
+        renderForm(g2d, state, stream, name, parentResources, parser, formDepth, false);
+    }
+
+    private void renderForm(Graphics2D g2d, GraphicsState state,
+                            PdfStream stream, String name, Resources parentResources,
+                            PDFParser parser, int formDepth, boolean insideGroup) {
         if (formDepth >= MAX_FORM_DEPTH) {
             LOG.warning(() -> "Max form XObject recursion depth reached for " + name);
             return;
@@ -2103,7 +2186,8 @@ public class PdfPageRenderer {
         boolean needsComposite = groupAlpha < 0.999f
                 || state.getSoftMask() != null
                 || !"Normal".equals(state.getBlendMode());
-        if (needsComposite && isTransparencyGroup(stream)) {
+        if (!insideGroup && isTransparencyGroup(stream)
+                && (needsComposite || isIsolatedTransparencyGroup(stream))) {
             renderFormOffscreen(g2d, state, stream, name, parentResources, parser,
                     formDepth, groupAlpha);
             return;
@@ -2123,6 +2207,24 @@ public class PdfPageRenderer {
             GraphicsState formState = state.clone();
             formState.concatMatrix(formMatrix);
 
+            // ISO 32000-1 8.10.1: the transformed Form BBox clips its content.
+            // Put it into the cloned graphics state so q/Q within the form
+            // cannot discard it, and leave the caller's clip unchanged.
+            Rectangle bbox = form.getBBox();
+            if (bbox != null) {
+                double x = Math.min(bbox.getLLX(), bbox.getURX());
+                double y = Math.min(bbox.getLLY(), bbox.getURY());
+                java.awt.Shape transformed = matrixToTransform(formState.getCTM())
+                        .createTransformedShape(new java.awt.geom.Rectangle2D.Double(x, y,
+                                Math.abs(bbox.getWidth()), Math.abs(bbox.getHeight())));
+                java.awt.geom.Area clip = new java.awt.geom.Area(transformed);
+                if (formState.getClipPath() != null) {
+                    clip.intersect(new java.awt.geom.Area(formState.getClipPath()));
+                }
+                formState.setClipPath(new GeneralPath(clip));
+                applyClip(g2d, formState);
+            }
+
             // Process form content stream. processOperator returns the
             // (potentially replaced) state — it MUST be carried forward,
             // otherwise Q never restores state inside the form and q/W/Q
@@ -2130,11 +2232,25 @@ public class PdfPageRenderer {
             // clipped away (llPDFLib-style per-cell clipping).
             Deque<GraphicsState> formStack = new ArrayDeque<>();
             GraphicsState formInitial = formState.clone();
+            boolean knockoutForms = false;
+            if (insideGroup && isIsolatedKnockoutGroup(stream)) {
+                try {
+                    knockoutForms = supportsOpaqueKnockout(formOps, formRes, parser,
+                            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()), true, false);
+                } catch (IOException | RuntimeException e) {
+                    LOG.fine(() -> "Could not inspect knockout group: " + e.getMessage());
+                }
+            }
             for (Operator op : formOps) {
                 if (Thread.currentThread().isInterrupted()) break; // cancelled
                 try {
-                    formState = processOperator(op, formState, formStack, formInitial,
-                            formRes, g2d, parser, formDepth + 1);
+                    if (knockoutForms && "Do".equals(op.getName())) {
+                        renderOpaqueKnockoutObject(op, formState, formStack, formInitial,
+                                formRes, g2d, parser, formDepth + 1);
+                    } else {
+                        formState = processOperator(op, formState, formStack, formInitial,
+                                formRes, g2d, parser, formDepth + 1);
+                    }
                 } catch (Exception e) {
                     LOG.fine(() -> "Error in form " + name + " operator " + op.getName());
                 }
@@ -2280,6 +2396,162 @@ public class PdfPageRenderer {
                 && "Transparency".equals(((org.aspose.pdf.engine.pdfobjects.PdfName) s).getName());
     }
 
+    /** ISO 32000-1 11.6.6: isolated groups start with a transparent backdrop. */
+    private boolean isIsolatedTransparencyGroup(PdfStream stream) {
+        PdfBase group = resolveRef(stream.get("Group"));
+        if (!(group instanceof PdfDictionary)) return false;
+        PdfBase isolated = resolveRef(((PdfDictionary) group).get("I"));
+        return isolated instanceof org.aspose.pdf.engine.pdfobjects.PdfBoolean
+                && ((org.aspose.pdf.engine.pdfobjects.PdfBoolean) isolated).getValue();
+    }
+
+    private boolean isIsolatedKnockoutGroup(PdfStream stream) {
+        PdfBase group = resolveRef(stream.get("Group"));
+        if (!(group instanceof PdfDictionary) || !isIsolatedTransparencyGroup(stream)) return false;
+        PdfBase knockout = resolveRef(((PdfDictionary) group).get("K"));
+        return knockout instanceof org.aspose.pdf.engine.pdfobjects.PdfBoolean
+                && ((org.aspose.pdf.engine.pdfobjects.PdfBoolean) knockout).getValue();
+    }
+
+    private boolean isKnockoutGroup(PdfStream stream) {
+        PdfBase group = resolveRef(stream.get("Group"));
+        if (!(group instanceof PdfDictionary)) return false;
+        PdfBase knockout = resolveRef(((PdfDictionary) group).get("K"));
+        return knockout instanceof org.aspose.pdf.engine.pdfobjects.PdfBoolean
+                && ((org.aspose.pdf.engine.pdfobjects.PdfBoolean) knockout).getValue();
+    }
+
+    /**
+     * Only opaque vector Form children have alpha equal to shape. For all
+     * other content retain the existing path until separate shape masks are
+     * available (ISO 32000-1 11.4.6).
+     */
+    private boolean supportsOpaqueKnockout(OperatorCollection ops, Resources resources,
+                                           PDFParser parser, java.util.Set<PdfStream> visiting,
+                                           boolean groupLevel, boolean singlePrimitive) throws IOException {
+        if (resources == null || resources.getPatterns() != null || resources.getShadings() != null) return false;
+        int painted = 0;
+        for (Operator op : ops) {
+            String name = op.getName();
+            if ("gs".equals(name)) {
+                PdfDictionary states = resources.getExtGState();
+                if (states == null || op.getOperands().size() != 1
+                        || !(op.getOperands().get(0) instanceof PdfName)) return false;
+                PdfBase value = resolveRef(states.get((PdfName) op.getOperands().get(0)));
+                if (!(value instanceof PdfDictionary)) return false;
+                PdfDictionary gs = (PdfDictionary) value;
+                if ((!groupLevel && (!isOpaqueAlpha(gs.get("CA")) || !isOpaqueAlpha(gs.get("ca"))))
+                        || resolveRef(gs.get("SMask")) instanceof PdfDictionary) return false;
+                PdfBase ais = resolveRef(gs.get("AIS"));
+                if (ais instanceof org.aspose.pdf.engine.pdfobjects.PdfBoolean
+                        && ((org.aspose.pdf.engine.pdfobjects.PdfBoolean) ais).getValue()) return false;
+            }
+            if ("BT".equals(name) || "BI".equals(name) || "sh".equals(name)
+                    || "SCN".equals(name) || "scn".equals(name)) return false;
+            boolean pathPaint = "S".equals(name) || "s".equals(name) || "f".equals(name)
+                    || "F".equals(name) || "f*".equals(name) || "B".equals(name)
+                    || "B*".equals(name) || "b".equals(name) || "b*".equals(name);
+            if (groupLevel && pathPaint) return false;
+            if ((pathPaint || "Do".equals(name)) && ++painted > 1 && singlePrimitive) return false;
+            if (!"Do".equals(name)) continue;
+            if (resources.getXObjects() == null || op.getOperands().size() != 1
+                    || !(op.getOperands().get(0) instanceof PdfName)) return false;
+            PdfBase value = resolveRef(resources.getXObjects().get((PdfName) op.getOperands().get(0)));
+            if (!(value instanceof PdfStream) || !"Form".equals(((PdfStream) value).getNameAsString("Subtype"))) {
+                return false;
+            }
+            PdfStream child = (PdfStream) value;
+            if (!visiting.add(child)) return false;
+            XForm form = new XForm(child, "knockout", parser);
+            Resources childResources = form.getResources();
+            if (childResources == null) childResources = resources;
+            boolean supported = supportsOpaqueKnockout(form.getContents(), childResources, parser, visiting,
+                    false, !isTransparencyGroup(child));
+            visiting.remove(child);
+            if (!supported) return false;
+        }
+        return true;
+    }
+
+    private boolean isOpaqueAlpha(PdfBase value) {
+        if (value == null) return true;
+        value = resolveRef(value);
+        if (value instanceof org.aspose.pdf.engine.pdfobjects.PdfInteger) {
+            return ((org.aspose.pdf.engine.pdfobjects.PdfInteger) value).longValue() == 1;
+        }
+        return value instanceof org.aspose.pdf.engine.pdfobjects.PdfFloat
+                && ((org.aspose.pdf.engine.pdfobjects.PdfFloat) value).doubleValue() == 1.0;
+    }
+
+    /** Paint a child against transparent group backdrop, then knock out its shape. */
+    private void renderOpaqueKnockoutObject(Operator op, GraphicsState state,
+                                             Deque<GraphicsState> stack, GraphicsState initial,
+                                             Resources resources, Graphics2D g2d,
+                                             PDFParser parser, int formDepth) throws IOException {
+        java.awt.Shape clip = g2d.getClip();
+        if (clip == null) {
+            processOperator(op, state, stack, initial, resources, g2d, parser, formDepth);
+            return;
+        }
+        java.awt.Rectangle region = g2d.getTransform().createTransformedShape(clip).getBounds()
+                .intersection(new java.awt.Rectangle(0, 0, canvasPixelW, canvasPixelH));
+        if (region.width <= 0 || region.height <= 0) return;
+        BufferedImage object = new BufferedImage(region.width, region.height, BufferedImage.TYPE_INT_ARGB);
+        BufferedImage shape = new BufferedImage(region.width, region.height, BufferedImage.TYPE_INT_ARGB);
+        GraphicsState shapeState = state.clone();
+        shapeState.setNonStrokingAlpha(1f);
+        shapeState.setStrokingAlpha(1f);
+        shapeState.setBlendMode("Normal");
+        shapeState.setSoftMask(null);
+        renderKnockoutLayer(op, state, stack, initial, resources, g2d, parser, formDepth, region, clip, object);
+        renderKnockoutLayer(op, shapeState, new ArrayDeque<>(), shapeState.clone(), resources,
+                g2d, parser, formDepth, region, clip, shape);
+
+        // Remove (shape-alpha)/(1-alpha) before SRC_OVER. Together the two
+        // steps retain the old group's contribution by exactly 1-shape.
+        int[] colors = ((java.awt.image.DataBufferInt) object.getRaster().getDataBuffer()).getData();
+        int[] masks = ((java.awt.image.DataBufferInt) shape.getRaster().getDataBuffer()).getData();
+        for (int i = 0; i < masks.length; i++) {
+            int coverage = masks[i] >>> 24;
+            int opacity = colors[i] >>> 24;
+            int removal = opacity >= 255 ? 0 : Math.max(0,
+                    Math.min(255, Math.round((coverage - opacity) * 255f / (255 - opacity))));
+            masks[i] = removal << 24;
+        }
+        java.awt.geom.AffineTransform transform = g2d.getTransform();
+        java.awt.Composite composite = g2d.getComposite();
+        try {
+            g2d.setTransform(new java.awt.geom.AffineTransform());
+            g2d.setComposite(AlphaComposite.DstOut);
+            g2d.drawImage(shape, region.x, region.y, null);
+            g2d.setComposite(AlphaComposite.SrcOver);
+            g2d.drawImage(object, region.x, region.y, null);
+        } finally {
+            g2d.setComposite(composite);
+            g2d.setTransform(transform);
+        }
+    }
+
+    private void renderKnockoutLayer(Operator op, GraphicsState state, Deque<GraphicsState> stack,
+                                     GraphicsState initial, Resources resources, Graphics2D g2d,
+                                     PDFParser parser, int formDepth, java.awt.Rectangle region,
+                                     java.awt.Shape clip, BufferedImage target) throws IOException {
+        Graphics2D og = target.createGraphics();
+        renderTargets.put(og, target);
+        try {
+            og.setRenderingHints(g2d.getRenderingHints());
+            java.awt.geom.AffineTransform transform =
+                    java.awt.geom.AffineTransform.getTranslateInstance(-region.x, -region.y);
+            transform.concatenate(g2d.getTransform());
+            og.setTransform(transform);
+            og.setClip(clip);
+            processOperator(op, state, stack, initial, resources, og, parser, formDepth);
+        } finally {
+            renderTargets.remove(og);
+            og.dispose();
+        }
+    }
+
     /**
      * Renders a transparency-group form XObject into an offscreen ARGB buffer
      * and composites the result onto the canvas once, with the caller's
@@ -2302,11 +2574,24 @@ public class PdfPageRenderer {
         // is ~274 MP, ×704 groups = a 300s timeout). Sub-rect buffers make each
         // cost proportional to the group, not the page.
         java.awt.Rectangle dev = offscreenDeviceBounds(g2d, state, stream, parser);
+        BufferedImage backdrop = renderTargets.get(g2d);
+        boolean nonIsolated = !isIsolatedTransparencyGroup(stream) && !isKnockoutGroup(stream)
+                && state.getSoftMask() == null && "Normal".equals(state.getBlendMode())
+                && backdrop != null && backdrop.getType() == BufferedImage.TYPE_INT_ARGB;
+        if (nonIsolated) {
+            dev = dev.intersection(new java.awt.Rectangle(0, 0, backdrop.getWidth(), backdrop.getHeight()));
+        }
         if (dev.width <= 0 || dev.height <= 0) return;
         int bufW = dev.width;
         int bufH = dev.height;
         BufferedImage buf = new BufferedImage(bufW, bufH, BufferedImage.TYPE_INT_ARGB);
+        int[] initialBackdrop = null;
+        if (nonIsolated) {
+            initialBackdrop = backdrop.getRGB(dev.x, dev.y, bufW, bufH, null, 0, bufW);
+            buf.setRGB(0, 0, bufW, bufH, initialBackdrop, 0, bufW);
+        }
         Graphics2D og = buf.createGraphics();
+        renderTargets.put(og, buf);
         try {
             og.setRenderingHints(g2d.getRenderingHints());
             // Full-buffer clip first (identity space): shading fills need
@@ -2324,9 +2609,25 @@ public class PdfPageRenderer {
             groupState.setStrokingAlpha(1.0f);
             groupState.setBlendMode("Normal");
             groupState.setSoftMask(null);
-            renderForm(og, groupState, stream, name, parentResources, parser, formDepth);
+            renderForm(og, groupState, stream, name, parentResources, parser, formDepth, true);
         } finally {
+            renderTargets.remove(og);
             og.dispose();
+        }
+
+        if (nonIsolated) {
+            interpolateBackdrop(buf, initialBackdrop, groupAlpha);
+            java.awt.geom.AffineTransform saved = g2d.getTransform();
+            java.awt.Composite composite = g2d.getComposite();
+            try {
+                g2d.setTransform(new java.awt.geom.AffineTransform());
+                g2d.setComposite(AlphaComposite.Src);
+                g2d.drawImage(buf, dev.x, dev.y, null);
+            } finally {
+                g2d.setComposite(composite);
+                g2d.setTransform(saved);
+            }
+            return;
         }
 
         // §11.6.5.2: modulate the group's alpha by the soft mask, if one is set.
@@ -2345,6 +2646,28 @@ public class PdfPageRenderer {
         } finally {
             g2d.setComposite(savedComposite);
             g2d.setTransform(savedTransform);
+        }
+    }
+
+    /** Interpolate premultiplied colours when imposing a non-isolated group. */
+    private void interpolateBackdrop(BufferedImage image, int[] initial, float alpha) {
+        int[] result = ((java.awt.image.DataBufferInt) image.getRaster().getDataBuffer()).getData();
+        float weight = Math.max(0, Math.min(1, alpha));
+        for (int i = 0; i < result.length; i++) {
+            int b = initial[i], g = result[i];
+            float ba = (b >>> 24) / 255f, ga = (g >>> 24) / 255f;
+            float outAlpha = ba * (1 - weight) + ga * weight;
+            if (outAlpha <= 0) {
+                result[i] = 0;
+                continue;
+            }
+            int out = Math.round(outAlpha * 255) << 24;
+            for (int shift = 16; shift >= 0; shift -= 8) {
+                int bc = (b >>> shift) & 255, gc = (g >>> shift) & 255;
+                int channel = Math.round((bc * ba * (1 - weight) + gc * ga * weight) / outAlpha);
+                out |= Math.min(255, Math.max(0, channel)) << shift;
+            }
+            result[i] = out;
         }
     }
 

@@ -33,6 +33,53 @@ import org.w3c.dom.NodeList;
  */
 public class HtmlSdmReaderTest {
 
+    @Test
+    public void looseTextTrimsBlockEdgesButRetainsInlineWordBoundary() {
+        SdmDocument d = read("\n  before <b>bold</b> after \n");
+        Paragraph p = (Paragraph) d.getChildren().get(0);
+        assertEquals("before bold after", joinRuns(p.getInline()));
+    }
+
+    @Test
+    public void orderedListPreservesCssCounterSetForGeneratedMarkers() {
+        String css = "<style>li::before{counter-increment:item;content:counters(item,'.') '. '}</style>";
+        SdmDocument d = read(css + "<ol style='counter-set:item 4'><li>one</li></ol>");
+        assertEquals(5, ((ListBlock) d.getChildren().get(0)).getStart());
+    }
+
+    @Test
+    public void unrelatedCssCounterDoesNotChangeOrderedListNumbering() {
+        SdmDocument d = read("<ol start='3' style='counter-set:item 4'><li>one</li></ol>");
+        assertEquals(3, ((ListBlock) d.getChildren().get(0)).getStart());
+        d = read("<style>.other li::before{counter-increment:item;content:counter(item)}</style>"
+                + "<ol start='3' style='counter-set:item 4'><li>one</li></ol>");
+        assertEquals(3, ((ListBlock) d.getChildren().get(0)).getStart());
+    }
+
+    @Test
+    public void formPreservesContentsAndBreakOnInlineBlockWrapper() {
+        SdmDocument d = read("<form><p>Before</p>"
+                + "<span style='display:block;page-break-before:always'>"
+                + "<p>After</p></span></form>");
+        Container form = (Container) d.getChildren().get(0);
+        assertEquals(2, form.getChildren().size());
+        assertEquals(Boolean.TRUE, form.getChildren().get(1).getAttributes().get("page-break-before"));
+    }
+
+    @Test
+    public void standaloneTableCellKeepsNestedBlocks() {
+        SdmDocument d = read("<td><h1>Heading</h1><p>Body</p></td>");
+        Container cell = (Container) d.getChildren().get(0);
+        assertEquals(SdmNodeType.HEADING, cell.getChildren().get(0).getType());
+        assertEquals(SdmNodeType.PARAGRAPH, cell.getChildren().get(1).getType());
+    }
+
+    @Test
+    public void imageOnlyParagraphRemainsImageBlock() {
+        SdmDocument d = read("<p><img width='20' height='30' src='data:image/png;base64,iVBORw0KGgo='/></p>");
+        assertEquals(SdmNodeType.FIGURE, d.getChildren().get(0).getType());
+    }
+
     private static SdmDocument read(String html) {
         return new HtmlSdmReader().read("<html><body>" + html + "</body></html>", null, null);
     }
@@ -124,15 +171,24 @@ public class HtmlSdmReaderTest {
     // ---- CSS cascade cases -------------------------------------------------
 
     @Test
+    public void quotedSemicolonInFontFamilyDoesNotBreakFollowingInlineStyle() {
+        SdmDocument d = read("<p style=\"font-family:'Courier;Test';font-weight:bold\">text</p>");
+        Paragraph p = (Paragraph) d.getChildren().get(0);
+        TextStyle style = runWithText(p.getInline(), "text").getStyle();
+        assertEquals("Courier;Test", style.getFontFamily());
+        assertTrue(style.isBold());
+    }
+
+    @Test
     public void inheritedFontSizeFlowsToChild() {
         SdmDocument d = read("<div style=\"font-size:20px\"><p>child</p></div>");
         Container div = (Container) d.getChildren().get(0);
         Paragraph p = (Paragraph) div.getChildren().get(0);
         TextStyle st = runWithText(p.getInline(), "child").getStyle();
         assertNotNull(st, "inherited font-size produces explicit style");
-        // The existing CssStyleParser treats px as pt (1:1), so 20px -> 20pt;
-        // the point of this fixture is that the size INHERITS div -> child p.
-        assertEquals(20.0, st.getFontSize(), 0.01);
+        // CSS uses 96px per inch and PDF uses 72pt per inch; 20px is 15pt.
+        // Verify that the computed size is inherited from the div by the child.
+        assertEquals(15.0, st.getFontSize(), 0.01);
     }
 
     @Test

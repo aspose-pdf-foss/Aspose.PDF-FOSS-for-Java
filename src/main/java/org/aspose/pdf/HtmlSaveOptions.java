@@ -10,6 +10,191 @@ package org.aspose.pdf;
  */
 public class HtmlSaveOptions extends SaveOptions {
 
+    /** CSS content passed to a custom CSS-saving callback. */
+    public static class CssSavingInfo {
+        private int cssNumber;
+        private String supposedURL;
+        private java.io.InputStream contentStream;
+        /** Creates an empty CSS description. */ public CssSavingInfo() { }
+        /** @return one-based CSS part number */ public int getCssNumber() { return cssNumber; }
+        /** @param value one-based CSS part number */ public void setCssNumber(int value) { cssNumber = value; }
+        /** @return URL proposed for the CSS */ public String getSupposedURL() { return supposedURL; }
+        /** @param value URL proposed for the CSS */ public void setSupposedURL(String value) { supposedURL = value; }
+        /** @return stream containing CSS bytes, open during the callback */ public java.io.InputStream getContentStream() { return contentStream; }
+        /** @param value stream containing CSS bytes */ public void setContentStream(java.io.InputStream value) { contentStream = value; }
+    }
+
+    /** Saves CSS contents supplied by the converter. */
+    public abstract static class CssSavingStrategy {
+        /** Creates a CSS-saving strategy. */ public CssSavingStrategy() { }
+        /** Processes CSS content.
+         * @param info CSS number, URL and input stream
+         */
+        public abstract void invoke(CssSavingInfo info);
+    }
+
+    /** Indicates whether a custom CSS URL request was cancelled. */
+    public static class CssUrlRequestInfo {
+        private boolean customProcessingCancelled;
+        /** Creates a URL request. */ public CssUrlRequestInfo() { }
+        /** @return whether default URL and saving were requested */ public boolean isCustomProcessingCancelled() { return customProcessingCancelled; }
+        /** @param value whether to use default URL and saving */ public void setCustomProcessingCancelled(boolean value) { customProcessingCancelled = value; }
+    }
+
+    /** Supplies a CSS URL or a numbered URL template. */
+    public abstract static class CssUrlMakingStrategy {
+        /** Creates a CSS URL strategy. */ public CssUrlMakingStrategy() { }
+        /** Produces an output CSS URL.
+         * @param info URL request and cancellation flag
+         * @return URL, or URL template containing {0} for split CSS
+         */
+        public abstract String invoke(CssUrlRequestInfo info);
+    }
+
+    private CssSavingStrategy customCssSavingStrategy;
+    private CssUrlMakingStrategy customStrategyOfCssUrlCreation;
+
+    /** @return custom CSS saver, or null */ public CssSavingStrategy getCustomCssSavingStrategy() { return customCssSavingStrategy; }
+    /** @param value custom CSS saver, or null */ public void setCustomCssSavingStrategy(CssSavingStrategy value) { customCssSavingStrategy = value; }
+    /** @return custom CSS URL strategy, or null */ public CssUrlMakingStrategy getCustomStrategyOfCssUrlCreation() { return customStrategyOfCssUrlCreation; }
+    /** @param value custom CSS URL strategy, or null */ public void setCustomStrategyOfCssUrlCreation(CssUrlMakingStrategy value) { customStrategyOfCssUrlCreation = value; }
+
+    private SaveOptions.BorderInfo pageBorderIfAny;
+    private float additionalMarginWidthInPoints;
+
+    /** @return optional border around each output PDF page */
+    public SaveOptions.BorderInfo getPageBorderIfAny() { return pageBorderIfAny; }
+    /** @param value border around each output PDF page, or null */
+    public void setPageBorderIfAny(SaveOptions.BorderInfo value) { pageBorderIfAny = value; }
+    /** @return extra margin around output pages, in points */
+    public float getAdditionalMarginWidthInPoints() { return additionalMarginWidthInPoints; }
+    /** @param value nonnegative extra margin, in points */
+    public void setAdditionalMarginWidthInPoints(float value) {
+        if (!Float.isFinite(value) || value < 0) throw new IllegalArgumentException("Additional margin must be finite and nonnegative");
+        additionalMarginWidthInPoints = value;
+    }
+
+    /** Types of image resources supplied during HTML conversion. */
+    public static final class HtmlImageType {
+        /** JPEG image. */ public static final int Jpeg = 0;
+        /** PNG image. */ public static final int Png = 1;
+        /** BMP image. */ public static final int Bmp = 2;
+        /** GIF image. */ public static final int Gif = 3;
+        /** TIFF image. */ public static final int Tiff = 4;
+        /** SVG image. */ public static final int Svg = 5;
+        /** Compressed SVG image. */ public static final int ZippedSvg = 6;
+        /** Unknown image format. */ public static final int Unknown = 7;
+        private HtmlImageType() { }
+    }
+
+    /** Whether an image is referenced from an HTML page or from an SVG image. */
+    public static final class ImageParentTypes {
+        /** The image is referenced directly from HTML. */ public static final int HtmlPage = 0;
+        /** The image is referenced from an SVG. */ public static final int SvgImage = 1;
+        private ImageParentTypes() { }
+    }
+
+    /** Image data and its source and output page numbers for a custom resource strategy. */
+    public static class HtmlImageSavingInfo extends SaveOptions.ResourceSavingInfo {
+        private int pdfHostPageNumber = 1;
+        private int htmlHostPageNumber = 1;
+        private int imageType = HtmlImageType.Unknown;
+        private int parentType = ImageParentTypes.HtmlPage;
+
+        /** Creates an empty image description. */
+        public HtmlImageSavingInfo() { super(new byte[0], "", SaveOptions.NodeLevelResourceType.Image); }
+        /** Creates an image description.
+         * @param bytes encoded image
+         * @param name suggested file name
+         */
+        public HtmlImageSavingInfo(byte[] bytes, String name) { super(bytes, name, SaveOptions.NodeLevelResourceType.Image); }
+        /** @return source PDF page number */ public int getPdfHostPageNumber() { return pdfHostPageNumber; }
+        /** @param value source PDF page number */ public void setPdfHostPageNumber(int value) { pdfHostPageNumber = value; }
+        /** @return output HTML page number */ public int getHtmlHostPageNumber() { return htmlHostPageNumber; }
+        /** @param value output HTML page number */ public void setHtmlHostPageNumber(int value) { htmlHostPageNumber = value; }
+        /** @return image type */ public int getImageType() { return imageType; }
+        /** @param value image type */ public void setImageType(int value) { imageType = value; }
+        /** @return resource parent type */ public int getParentType() { return parentType; }
+        /** @param value resource parent type */ public void setParentType(int value) { parentType = value; }
+    }
+
+    /** Receives an image resource and returns its URL in the output HTML. */
+    public abstract static class ResourceSavingStrategy {
+        /** Creates a strategy. */
+        public ResourceSavingStrategy() { }
+        /** Saves or otherwise handles a resource.
+         * @param info resource bytes, type and proposed name
+         * @return URL to use unless custom processing was cancelled
+         */
+        public abstract String invoke(SaveOptions.ResourceSavingInfo info);
+    }
+
+    private ResourceSavingStrategy customResourceSavingStrategy;
+
+    /** @return custom resource strategy, or null */
+    public ResourceSavingStrategy getCustomResourceSavingStrategy() { return customResourceSavingStrategy; }
+
+    /** Sets the custom image-resource strategy. Font, SVG and CSS resources are not yet emitted by this exporter.
+     * @param value strategy, or null to use default handling
+     */
+    public void setCustomResourceSavingStrategy(ResourceSavingStrategy value) { customResourceSavingStrategy = value; }
+
+    /** Receives the markup of one generated HTML document. */
+    public abstract static class HtmlPageMarkupSavingStrategy {
+        /** Creates a strategy. */
+        public HtmlPageMarkupSavingStrategy() { }
+
+        /** Processes markup; set cancellation on the argument to request default saving.
+         * @param info generated markup and page information
+         */
+        public abstract void invoke(HtmlPageMarkupSavingInfo info);
+    }
+
+    /** Information passed to a custom HTML markup saving strategy. */
+    public static class HtmlPageMarkupSavingInfo {
+        private java.io.InputStream contentStream;
+        private int htmlHostPageNumber;
+        private int pdfHostPageNumber;
+        private String supposedFileName;
+        private boolean customProcessingCancelled;
+
+        /** Creates markup information. */
+        public HtmlPageMarkupSavingInfo() { }
+        /** @return the generated markup stream */
+        public java.io.InputStream getContentStream() { return contentStream; }
+        /** @param value the generated markup stream */
+        public void setContentStream(java.io.InputStream value) { contentStream = value; }
+        /** @return one-based output page number */
+        public int getHtmlHostPageNumber() { return htmlHostPageNumber; }
+        /** @param value one-based output page number */
+        public void setHtmlHostPageNumber(int value) { htmlHostPageNumber = value; }
+        /** @return source page number, or zero for unsplit output */
+        public int getPdfHostPageNumber() { return pdfHostPageNumber; }
+        /** @param value source page number, or zero for unsplit output */
+        public void setPdfHostPageNumber(int value) { pdfHostPageNumber = value; }
+        /** @return suggested output file name */
+        public String getSupposedFileName() { return supposedFileName; }
+        /** @param value suggested output file name */
+        public void setSupposedFileName(String value) { supposedFileName = value; }
+        /** @return whether default saving was requested */
+        public boolean isCustomProcessingCancelled() { return customProcessingCancelled; }
+        /** @param value whether to request default saving */
+        public void setCustomProcessingCancelled(boolean value) { customProcessingCancelled = value; }
+    }
+
+    private HtmlPageMarkupSavingStrategy customHtmlSavingStrategy;
+
+    /** @return the custom markup strategy, or null for default saving */
+    public HtmlPageMarkupSavingStrategy getCustomHtmlSavingStrategy() { return customHtmlSavingStrategy; }
+
+    /** Sets the custom markup strategy. Its input stream is available only
+     * during the callback and is closed afterwards. Exceptions propagate to the caller.
+     * @param value the strategy, or null for default saving
+     */
+    public void setCustomHtmlSavingStrategy(HtmlPageMarkupSavingStrategy value) {
+        customHtmlSavingStrategy = value;
+    }
+
     /**
      * {@inheritDoc}
      *
@@ -111,6 +296,26 @@ public class HtmlSaveOptions extends SaveOptions {
     /** Whether vector-graphics page regions (charts, shapes, fills) are
      *  rasterized into {@code <img>} content in the HTML output. */
     private boolean rasterizeVectorGraphics = true;
+
+    /** Whether matching adjacent raster tiles should be combined where safe. */
+    private boolean tryMergeAdjacentSameBackgroundImages;
+
+    /** Returns whether adjacent identical background images may be combined.
+     * @return true when safe tile merging is enabled
+     */
+    public boolean isTryMergeAdjacentSameBackgroundImages() {
+        return tryMergeAdjacentSameBackgroundImages;
+    }
+
+    /** Sets whether adjacent identical background images may be combined.
+     * <p>Only image-only pages with compatible image transforms are currently
+     * merged; pages with clipping, forms or other drawing operators retain
+     * their separate images.</p>
+     * @param value true to enable safe tile merging
+     */
+    public void setTryMergeAdjacentSameBackgroundImages(boolean value) {
+        tryMergeAdjacentSameBackgroundImages = value;
+    }
 
     /** Whether to split the document into separate HTML pages. */
     private boolean splitIntoPages = false;
@@ -629,6 +834,42 @@ public class HtmlSaveOptions extends SaveOptions {
      */
     public void setSplitCssIntoPages(boolean value) {
         this.splitCssIntoPages = value;
+    }
+
+    /**
+     * Checks whether the options are consistent for the requested destination.
+     * The URL strategy is consulted when separate page stylesheets are requested.
+     *
+     * @param savingToStream whether the intended destination is a stream
+     * @throws IllegalArgumentException if the options are inconsistent
+     */
+    public void checkParametersConsistensyAndThrowExceptionOtherwise(boolean savingToStream) {
+        if (savingToStream) {
+            if (customStrategyOfCssUrlCreation == null || customCssSavingStrategy == null
+                    || customResourceSavingStrategy == null) {
+                throw new IllegalArgumentException("Inconsistent saving options detected: 'CustomStrategyOfCssUrlCreation', 'CustomCssSavingStrategy', "
+                        + "'CustomResourceSavingStrategy' may not be null when requested saving to stream without embedding CSS and resources!");
+            }
+            if (splitIntoPages) {
+                throw new IllegalArgumentException("Inconsistent saving options detected: 'SplitIntoPages' may not be 'true' when requested saving to stream!");
+            }
+            if (splitCssIntoPages) {
+                throw new IllegalArgumentException("Inconsistent saving options detected: 'SplitCssIntoPages' may not be 'true' when requested saving to stream!");
+            }
+        }
+        if (splitCssIntoPages && !splitIntoPages) {
+            throw new IllegalArgumentException("Inconsistent saving options detected: 'SplitCssIntoPages' can be 'true' only if 'SplitIntoPages' also is 'true'!");
+        }
+        if (splitCssIntoPages && customStrategyOfCssUrlCreation != null) {
+            CssUrlRequestInfo info = new CssUrlRequestInfo();
+            String url = customStrategyOfCssUrlCreation.invoke(info);
+            if (!info.isCustomProcessingCancelled() && (url == null || !url.contains("{0}"))) {
+                throw new IllegalArgumentException("Inconsistent saving options detected: if 'SplitCssIntoPages' set as 'true' and "
+                        + "'CustomStrategyOfCssUrlCreation' set, then 'CustomStrategyOfCssUrlCreation()' must "
+                        + "return formatting string like this one : 'SomeTargetLocation-page_{0}.css' that can be "
+                        + "used with string.Format() method to generate URL for this or that page number!");
+            }
+        }
     }
 
     /**

@@ -102,12 +102,18 @@ public class PdfSigner {
      */
     public List<SignatureVerificationResult> verify(Document document) throws Exception {
         List<SignatureVerificationResult> results = new ArrayList<>();
+        byte[] pdfBytes = document.getSourceBytesForVerification();
         Form form = document.getForm();
         for (Field field : form) {
             if (field instanceof SignatureField) {
                 SignatureField sigField = (SignatureField) field;
                 if (sigField.isSigned()) {
-                    results.add(verifySignature(sigField, document));
+                    // Signature validity is defined over the original PDF byte
+                    // ranges, not merely over a parseable PKCS#7 container.
+                    // ISO 32000-1:2008, 12.8.1 requires /ByteRange to be hashed.
+                    results.add(pdfBytes == null
+                            ? invalidVerificationResult(sigField)
+                            : verifySignatureWithBytes(sigField, pdfBytes));
                 }
             }
         }
@@ -413,6 +419,12 @@ public class PdfSigner {
                     field.getFullName(), false, null, null, null,
                     field.getReason(), field.getLocation());
         }
+    }
+
+    private SignatureVerificationResult invalidVerificationResult(SignatureField field) {
+        return new SignatureVerificationResult(
+                field.getFullName(), false, null, null, null,
+                field.getReason(), field.getLocation());
     }
 
     private SignatureVerificationResult verifySignatureWithBytes(SignatureField field,

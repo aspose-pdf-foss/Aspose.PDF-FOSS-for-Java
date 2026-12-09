@@ -20,6 +20,7 @@ public class Image extends BaseParagraph {
     private InputStream imageStream;
     private double fixWidth;
     private double fixHeight;
+    private double imageScale = 1.0;
     private String imageType;
     private String title;
     private int selectedFrame = -1;
@@ -101,6 +102,23 @@ public class Image extends BaseParagraph {
      */
     public void setFixHeight(double fixHeight) {
         this.fixHeight = fixHeight;
+    }
+
+    /** Returns the image scale factor.
+     * @return the scale factor (1 means unchanged)
+     */
+    public double getImageScale() {
+        return imageScale;
+    }
+
+    /** Sets the scale applied to the image dimensions.
+     * @param imageScale positive finite scale factor
+     */
+    public void setImageScale(double imageScale) {
+        if (!Double.isFinite(imageScale) || imageScale <= 0) {
+            throw new IllegalArgumentException("Image scale must be positive and finite");
+        }
+        this.imageScale = imageScale;
     }
 
     /**

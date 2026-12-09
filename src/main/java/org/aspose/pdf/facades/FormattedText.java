@@ -30,6 +30,7 @@ public class FormattedText {
     private FontStyle fontStyle;
     private EncodingType encoding;
     private float lineSpacing;
+    private final java.util.Map<Integer, Float> spacingAfterLine = new java.util.HashMap<>();
 
     /**
      * Creates an empty {@code FormattedText} instance.
@@ -216,8 +217,14 @@ public class FormattedText {
     public void addNewLineText(String text, float lineSpacing) {
         if (text != null) {
             lines.add(text);
+            spacingAfterLine.put(lines.size() - 1, lineSpacing);
         }
-        this.lineSpacing = lineSpacing;
+    }
+
+    /** Extra spacing after a source line, in points. */
+    float spacingAfterLine(int line) {
+        Float value = spacingAfterLine.get(line);
+        return value != null ? value : (line == 0 ? lineSpacing : 0f);
     }
 
     /**

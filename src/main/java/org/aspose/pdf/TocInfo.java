@@ -100,7 +100,8 @@ public class TocInfo {
          * Creates a LevelFormat with default settings.
          */
         public LevelFormat() {
-            // defaults
+            this.margin = new MarginInfo();
+            this.textState = new TextState();
         }
 
         /**

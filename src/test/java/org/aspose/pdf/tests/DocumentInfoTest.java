@@ -170,6 +170,25 @@ public class DocumentInfoTest {
     }
 
     @Test
+    public void parsesDayFirstProducerDatesAndRejectsInvalidDates() {
+        PdfDictionary dict = new PdfDictionary();
+        dict.set("ModDate", new PdfString("21/02/2006"));
+        dict.set("CreationDate", new PdfString("21/02/2006 5:22:55 PM"));
+        DocumentInfo info = new DocumentInfo(dict);
+        Calendar calendar = new GregorianCalendar();
+        calendar.setTime(info.getModDate());
+        assertEquals(21, calendar.get(Calendar.DAY_OF_MONTH));
+        assertEquals(Calendar.FEBRUARY, calendar.get(Calendar.MONTH));
+        assertEquals(0, calendar.get(Calendar.HOUR_OF_DAY));
+        calendar.setTime(info.getCreationDate());
+        assertEquals(17, calendar.get(Calendar.HOUR_OF_DAY));
+        assertEquals(22, calendar.get(Calendar.MINUTE));
+        assertEquals(55, calendar.get(Calendar.SECOND));
+        dict.set("ModDate", new PdfString("31/02/2006"));
+        assertNull(info.getModDate());
+    }
+
+    @Test
     public void setCreationDateWritesPdfDateString() {
         PdfDictionary dict = new PdfDictionary();
         DocumentInfo info = new DocumentInfo(dict);

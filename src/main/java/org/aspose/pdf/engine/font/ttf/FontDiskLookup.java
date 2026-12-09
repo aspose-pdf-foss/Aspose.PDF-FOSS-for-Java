@@ -125,6 +125,25 @@ public final class FontDiskLookup {
     }
 
     /**
+     * Searches the system font trees recursively for a particular file basename.
+     * This supports platforms where fonts are stored in nested family directories.
+     *
+     * @param basename font file basename without its extension
+     * @return standalone font data, or null if no matching file is available
+     */
+    public static byte[] loadByExactBasenameRecursive(String basename) {
+        if (basename == null || basename.isEmpty()) return null;
+        return cached("R:" + basename, () -> {
+            java.util.Set<String> names = java.util.Collections.singleton(basename);
+            for (String dir : osFontDirs()) {
+                byte[] data = searchRecursive(Paths.get(dir), names, 0);
+                if (data != null) return data;
+            }
+            return null;
+        });
+    }
+
+    /**
      * Resolves a font by {@code family} + style, searching {@code extraDirs} first (e.g. a
      * {@code -Dxfa.fontDir} override) then the OS font roots. Tries style-aware filename variants
      * ({@code arial}+bold → {@code arialbd}, {@code …i}, {@code …bi}, plus {@code -Bold}/{@code -Italic}

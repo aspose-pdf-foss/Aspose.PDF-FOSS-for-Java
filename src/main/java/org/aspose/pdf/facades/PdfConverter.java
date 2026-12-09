@@ -7,6 +7,7 @@ import org.aspose.pdf.PageCoordinateType;
 import org.aspose.pdf.PageSize;
 import org.aspose.pdf.devices.BmpDevice;
 import org.aspose.pdf.devices.CompressionType;
+import org.aspose.pdf.devices.GifDevice;
 import org.aspose.pdf.devices.JpegDevice;
 import org.aspose.pdf.devices.PageDevice;
 import org.aspose.pdf.devices.PngDevice;
@@ -43,6 +44,7 @@ public class PdfConverter implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(PdfConverter.class.getName());
 
     private Document document;
+    private String password;
     private Resolution resolution;
     private int currentPage;
     private int pageCount;
@@ -67,6 +69,14 @@ public class PdfConverter implements AutoCloseable {
         bindPdf(document);
     }
 
+    /** Configures the password used for subsequent file or stream bindings.
+     * @param password document password, or null for none */
+    public void setPassword(String password) { this.password = password; }
+
+    /** Returns the configured password.
+     * @return password, or null */
+    public String getPassword() { return password; }
+
     /**
      * Binds a PDF file to this converter.
      *
@@ -75,7 +85,7 @@ public class PdfConverter implements AutoCloseable {
      */
     public boolean bindPdf(String inputFile) {
         try {
-            this.document = new Document(inputFile);
+            this.document = password == null ? new Document(inputFile) : new Document(inputFile, password);
             return true;
         } catch (Exception e) {
             LOG.log(Level.WARNING, "Failed to bind PDF from file: " + inputFile, e);
@@ -91,7 +101,7 @@ public class PdfConverter implements AutoCloseable {
      */
     public boolean bindPdf(InputStream inputStream) {
         try {
-            this.document = new Document(inputStream);
+            this.document = password == null ? new Document(inputStream) : new Document(inputStream, password);
             return true;
         } catch (Exception e) {
             LOG.log(Level.WARNING, "Failed to bind PDF from stream", e);
@@ -297,7 +307,7 @@ public class PdfConverter implements AutoCloseable {
      * Renders the next page to an image file.
      *
      * @param outputFile path to the output image file
-     * @param format     image format: "jpeg", "jpg", or "png"
+     * @param format     image format: "jpeg", "jpg", "png", "bmp", or "gif"
      * @return {@code true} on success
      */
     public boolean getNextImage(String outputFile, String format) {
@@ -313,7 +323,7 @@ public class PdfConverter implements AutoCloseable {
      * Renders the next page to an output stream.
      *
      * @param stream the output stream
-     * @param format image format: "jpeg", "jpg", or "png"
+     * @param format image format: "jpeg", "jpg", "png", "bmp", or "gif"
      * @return {@code true} on success
      */
     public boolean getNextImage(OutputStream stream, String format) {
@@ -525,6 +535,13 @@ public class PdfConverter implements AutoCloseable {
         return saveAsTIFF(outputFile, (TiffSettings) null, (Resolution) null);
     }
 
+    /** Saves the selected pages as a multi-page TIFF to a caller-owned stream.
+     * @param stream destination stream
+     * @return true on success */
+    public boolean saveAsTIFF(OutputStream stream) {
+        return saveAsTIFF(stream, (TiffSettings) null, (Resolution) null);
+    }
+
     /**
      * Saves all pages of the bound document as a multi-page TIFF with settings.
      *
@@ -652,7 +669,21 @@ public class PdfConverter implements AutoCloseable {
         return saveAsTIFF(outputFile, width, height, new TiffSettings(CompressionType.CCITT4));
     }
 
+    /** Saves selected pages as a TIFF Class F stream with target dimensions.
+     * @param outputStream caller-owned destination stream
+     * @param width output width in pixels
+     * @param height output height in pixels
+     * @return true on success */
+    public boolean saveAsTIFFClassF(OutputStream outputStream, int width, int height) {
+        return saveAsTIFF(outputStream, width, height, new TiffSettings(CompressionType.CCITT4));
+    }
+
     private boolean saveAsTIFF(OutputStream stream, TiffSettings settings, Resolution res) {
+        return saveAsTIFF(stream, settings, res, 0, 0);
+    }
+
+    private boolean saveAsTIFF(OutputStream stream, TiffSettings settings, Resolution res,
+                               int width, int height) {
         if (document == null) {
             LOG.warning("No document bound; call bindPdf() first");
             return false;
@@ -666,7 +697,16 @@ public class PdfConverter implements AutoCloseable {
             int from = effectiveStartPage(total);
             int to = effectiveEndPage(total, from);
             Resolution r = (res != null) ? res : resolution;
-            TiffDevice device = new TiffDevice(r, settings);
+            TiffSettings effectiveSettings = settings;
+            if (effectiveSettings == null) {
+                // PdfConverter's default TIFF is 32 bpp; retain the writer's
+                // default compression when no settings were supplied.
+                effectiveSettings = new TiffSettings(org.aspose.pdf.devices.ColorDepth.Format32bpp);
+                effectiveSettings.setCompression(null);
+            }
+            TiffDevice device = width > 0 && height > 0
+                    ? new TiffDevice(width, height, r, effectiveSettings)
+                    : new TiffDevice(r, effectiveSettings);
             device.process(document, from, to, stream);
             return true;
         } catch (Exception e) {
@@ -676,9 +716,7 @@ public class PdfConverter implements AutoCloseable {
     }
 
     private boolean saveAsTIFFInternal(OutputStream stream, TiffSettings settings, int width, int height) {
-        // width/height are accepted for API parity; TiffDevice renders at the
-        // current resolution. Scaling to explicit pixel size is a future enhancement.
-        return saveAsTIFF(stream, settings, null);
+        return saveAsTIFF(stream, settings, null, width, height);
     }
 
     /**
@@ -709,6 +747,9 @@ public class PdfConverter implements AutoCloseable {
         if ("bmp".equals(fmt)) {
             return new BmpDevice(resolution);
         }
+        if ("gif".equals(fmt)) {
+            return new GifDevice(resolution);
+        }
         return new PngDevice(resolution);
     }
 
@@ -730,6 +771,10 @@ public class PdfConverter implements AutoCloseable {
                 return sized
                         ? new BmpDevice(width, height, resolution)
                         : new BmpDevice(resolution);
+            case GIF:
+                return sized
+                        ? new GifDevice(width, height, resolution)
+                        : new GifDevice(resolution);
             case EMF:
             case PNG:
             default:

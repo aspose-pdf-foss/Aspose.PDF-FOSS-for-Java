@@ -125,6 +125,17 @@ public final class PdfSdmReader {
      * @throws IOException if page content cannot be read
      */
     public Result read(Document doc, byte[] fileBytes) throws IOException {
+        return read(doc, fileBytes, 0);
+    }
+
+    /** Projects one source page while retaining original geometry page indices.
+     * @param doc source document
+     * @param fileBytes source bytes or null
+     * @param selectedPage one-based page, or zero for all pages
+     * @return semantic and geometry models
+     * @throws IOException if a page cannot be read
+     */
+    public Result read(Document doc, byte[] fileBytes, int selectedPage) throws IOException {
         UUID ns = SdmIds.nsDoc(fileBytes != null ? fileBytes : new byte[0]);
         SdmDocument sdm = new SdmDocument();
         sdm.setNsDoc(ns);
@@ -141,8 +152,9 @@ public final class PdfSdmReader {
         // wide/landscape form otherwise gets crushed into portrait and explodes.
         if (pages.getCount() > 0) {
             try {
-                Rectangle pr = pages.get(1).getRect();
-                if (pr == null) pr = pages.get(1).getMediaBox();
+                Page metadataPage = pages.get(selectedPage > 0 ? selectedPage : 1);
+                Rectangle pr = metadataPage.getRect();
+                if (pr == null) pr = metadataPage.getMediaBox();
                 if (pr != null && pr.getWidth() > 1 && pr.getHeight() > 1) {
                     sdm.getMetadata().getCustom().put("page-width",
                             String.format(Locale.ROOT, "%.2f", pr.getWidth()));
@@ -154,7 +166,13 @@ public final class PdfSdmReader {
             }
         }
         for (int i = 1; i <= pages.getCount(); i++) {
-            readPage(pages.get(i), i - 1, ns, sdm, pgm);
+            if (selectedPage == 0 || selectedPage == i) {
+                readPage(pages.get(i), i - 1, ns, sdm, pgm);
+            } else {
+                Rectangle r = pages.get(i).getRect();
+                pgm.addPage(new PgmPage(i - 1, r != null ? r.getWidth() : 612,
+                        r != null ? r.getHeight() : 792, pages.get(i).getRotate()));
+            }
         }
         return new Result(sdm, pgm);
     }

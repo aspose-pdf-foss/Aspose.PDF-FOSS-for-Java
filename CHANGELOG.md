@@ -7,6 +7,7 @@ knowledge model (`/knowledge-diff pdf java`), not from raw commit history — ev
 Added/Changed/Removed line traces to a real API symbol or claim. GitHub's own
 auto-generated release notes on each [Release](https://github.com/aspose-pdf-foss/Aspose.PDF-FOSS-for-Java/releases)
 are a convenience summary only; this file is the authoritative record.
+The 26.12 entry below summarizes changes from the project commit history.
 
 ## 26.8.0 — 2026-08-21
 
@@ -195,5 +196,42 @@ Maintenance release: a text-extraction correctness fix on the core
     <groupId>org.aspose</groupId>
     <artifactId>aspose-pdf-foss</artifactId>
     <version>26.11.0</version>
+</dependency>
+```
+
+
+## [26.12]
+
+Release 26.12 improves text handling, HTML conversion, PDF editing and security.
+
+### Added
+
+- XML form import and export, and support for selecting multiple list items.
+- More options for PDF editing, including page operations, bookmarks,
+  annotations and stream-based operations.
+
+### Changed
+
+- Improved text extraction, search and replacement, including better support
+  for Arabic and Hebrew.
+- Improved HTML-to-PDF layout, CSS and font support, and PDF-to-HTML export
+  of selected pages, links and right-to-left text.
+- Improved transparency rendering and TIFF color preservation.
+- Expanded compatibility with the Aspose.PDF API.
+
+### Fixed
+
+- Text replacement now better preserves surrounding content.
+- Fixed signature verification for modified PDFs and improved redaction of
+  sensitive text and image content.
+- Fixed issues with saving a document repeatedly to the same file.
+
+### Maven Coordinates
+
+```xml
+<dependency>
+    <groupId>org.aspose</groupId>
+    <artifactId>aspose-pdf-foss</artifactId>
+    <version>26.12.0</version>
 </dependency>
 ```

@@ -18,9 +18,9 @@ import java.util.logging.Logger;
  * (put-before-recurse). Shared resources — e.g. the same font referenced by
  * many pages — are cloned once and reused through the same map.</p>
  *
- * <p>Streams are copied via their decoded bytes, because the encoded bytes
- * may be encrypted with the source document's key and would be
- * unintelligible to the target.</p>
+ * <p>Unchanged unencrypted streams retain their encoded bytes. Streams with
+ * pending decoded edits or an active decryptor are copied as decoded data so
+ * edits are preserved and ciphertext is not transferred to another document.</p>
  *
  * <p><b>Iterative fill.</b> Cloning is split into two phases — allocation
  * (creating an empty clone of every encountered node and recording the
@@ -299,11 +299,11 @@ public final class PdfObjectCloner {
             PdfBase clonedVal = cloneInternal(e.getValue());
             if (clonedVal != null) out.set(e.getKey(), clonedVal);
         }
-        // Prefer encoded bytes when source is unencrypted — avoids re-encoding
-        // through filters that do not implement encode() (JPXDecode, DCTDecode,
-        // CCITTFaxDecode). Fall back to decoded bytes only when the source
-        // stream is ciphertext.
-        if (src.hasActiveDecryptor()) {
+        // Preserve pending edits: setDecodedData invalidates the old encoded
+        // bytes, so getEncodedData() would otherwise copy an empty stream.
+        // For unchanged, unencrypted streams prefer encoded bytes, avoiding
+        // re-encoding filters such as JPXDecode, DCTDecode and CCITTFaxDecode.
+        if (src.hasPendingDecodedData() || src.hasActiveDecryptor()) {
             byte[] decoded = src.getDecodedData();
             out.setDecodedData(decoded != null ? decoded : new byte[0]);
         } else {

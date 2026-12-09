@@ -119,6 +119,15 @@ public class Arc extends Shape {
         return endAngle;
     }
 
+    /** Returns the arc's end point in the graph's coordinate system.
+     * @return an array containing the end point's x and y coordinates
+     */
+    public float[] getEndPosition() {
+        double radians = Math.toRadians(endAngle);
+        return new float[] {(float) (posX + radius * Math.cos(radians)),
+                (float) (posY + radius * Math.sin(radians))};
+    }
+
     /**
      * Sets the end angle in degrees.
      *

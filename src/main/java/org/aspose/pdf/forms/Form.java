@@ -36,7 +36,25 @@ public class Form implements Iterable<Field> {
     /** Get field by full name */
     public Field get(String fieldName) {
         ensureLoaded();
-        return fieldsByName.get(fieldName);
+        Field exact = fieldsByName.get(fieldName);
+        if (exact != null || fieldName == null || acroFormDict.get("XFA") == null) return exact;
+        // XFA SOM paths may omit anonymous layout-only subforms. Accept this
+        // shorter spelling only when it still identifies exactly one field.
+        String wanted = withoutAnonymousSubforms(fieldName);
+        Field match = null;
+        for (Field field : fields) {
+            String fullName = field.getFullName();
+            if (fullName != null && withoutAnonymousSubforms(fullName).equals(wanted)) {
+                if (match != null && match != field) return null;
+                match = field;
+            }
+        }
+        return match;
+    }
+
+    private static String withoutAnonymousSubforms(String name) {
+        return name.replaceAll("(^|\\.)#subform(?:\\[\\d+\\])?(?=\\.|$)", "")
+                .replaceFirst("^\\.", "");
     }
 
     /**
@@ -84,6 +102,24 @@ public class Form implements Iterable<Field> {
     public Field[] getFields() {
         ensureLoaded();
         return fields.toArray(new Field[0]);
+    }
+
+    /** Returns fields whose widget rectangles lie inside the given rectangle.
+     * @param rectangle search rectangle in page coordinates
+     * @return matching fields in form order
+     */
+    public Field[] getFieldsInRect(org.aspose.pdf.Rectangle rectangle) {
+        if (rectangle == null) throw new IllegalArgumentException("Rectangle must not be null");
+        ensureLoaded();
+        java.util.List<Field> result = new java.util.ArrayList<>();
+        for (Field field : fields) {
+            org.aspose.pdf.Rectangle bounds = field.getRect();
+            if (bounds != null && bounds.getLLX() >= rectangle.getLLX()
+                    && bounds.getLLY() >= rectangle.getLLY()
+                    && bounds.getURX() <= rectangle.getURX()
+                    && bounds.getURY() <= rectangle.getURY()) result.add(field);
+        }
+        return result.toArray(new Field[0]);
     }
 
     /** Total field count */
@@ -182,10 +218,28 @@ public class Form implements Iterable<Field> {
         return fields.iterator();
     }
 
-    /** Form type — detects XFA presence from the /XFA entry in the AcroForm dictionary. */
+    /**
+     * Returns the form type. XFA documents marked for regeneration are dynamic;
+     * hybrid forms with existing AcroForm fields are static.
+     *
+     * @return the detected form type, or generic XFA when it cannot be determined
+     */
     public FormType getType() {
         PdfBase xfa = resolveRef(acroFormDict.get("XFA"));
         if (xfa == null) return FormType.Standard;
+        try {
+            // ISO 32000-1:2008 Table 28: /NeedsRendering requests regeneration
+            // of the XFA form when the document is opened.
+            if (document != null && document.getCatalog().getBoolean("NeedsRendering", false)) {
+                return FormType.Dynamic;
+            }
+            PdfBase fieldEntry = resolveRef(acroFormDict.get("Fields"));
+            if (fieldEntry instanceof PdfArray && ((PdfArray) fieldEntry).size() > 0) {
+                return FormType.Static;
+            }
+        } catch (IOException e) {
+            LOG.fine("Cannot determine XFA form type: " + e.getMessage());
+        }
         return FormType.XFA;
     }
 
@@ -199,8 +253,14 @@ public class Form implements Iterable<Field> {
      * existing /Fields AcroForm content.
      *
      * @param type the desired form type
+     * @throws org.aspose.pdf.InvalidFormTypeOperationException if a standard form
+     *         is changed to a dynamic XFA form
      */
     public void setType(FormType type) {
+        if (type == FormType.Dynamic && getType() == FormType.Standard) {
+            throw new org.aspose.pdf.InvalidFormTypeOperationException(
+                    "The 'standard' form can't be converted into 'dynamic'");
+        }
         if (type == FormType.Standard) {
             XfaForm xfa = getXFA();
             if (xfa != null && document != null) {
@@ -498,7 +558,20 @@ public class Form implements Iterable<Field> {
      * @throws IOException if reading appearance streams or modifying content fails
      */
     public void flatten() throws IOException {
+        flattenInternal(getNeedAppearances());
+    }
+
+    private void flattenInternal(boolean updateAppearances) throws IOException {
         ensureLoaded();
+
+        // ISO 32000-1 §12.7.2: NeedAppearances asks the viewer to build
+        // widget appearances from the field values. Before flattening there
+        // will be no interactive viewer to do this, so create them now.
+        if (updateAppearances) {
+            for (Field field : fields) {
+                regenerateFlattenAppearance(field);
+            }
+        }
 
         // Collect all pages that contain form widget annotations
         Set<Page> pagesToFlatten = new LinkedHashSet<>();
@@ -545,8 +618,20 @@ public class Form implements Iterable<Field> {
      * @throws IOException if reading appearance streams or modifying content fails
      */
     public void flatten(FlattenSettings settings) throws IOException {
-        // For now, delegate to the standard flatten; settings are stored for future use
-        flatten();
+        flattenInternal(settings == null ? getNeedAppearances() : settings.getUpdateAppearances());
+    }
+
+    private void regenerateFlattenAppearance(Field field) {
+        String value = field.getValue();
+        // The current text and choice appearance builders emit single-byte
+        // Latin text. Preserve an existing appearance for other scripts rather
+        // than replacing its glyphs with question marks.
+        if ((field instanceof TextBoxField || field instanceof ComboBoxField)
+                && value != null && !java.nio.charset.StandardCharsets.ISO_8859_1.newEncoder().canEncode(value)) {
+            LOG.fine("Keeping existing field appearance for non-Latin value: " + field.getFullName());
+            return;
+        }
+        field.regenerateAppearanceIfSupported();
     }
 
     /**

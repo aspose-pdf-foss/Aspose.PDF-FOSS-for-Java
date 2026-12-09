@@ -15,6 +15,8 @@ public enum ImageFormat {
     JPEG,
     /** Bitmap (uncompressed RGB). */
     BMP,
+    /** Graphics Interchange Format, indexed colour. */
+    GIF,
     /** Tagged Image File Format (single page). */
     TIFF,
     /**

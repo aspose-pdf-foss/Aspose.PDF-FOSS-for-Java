@@ -9,6 +9,7 @@ import org.aspose.pdf.engine.pdfobjects.PdfObjectKey;
 import org.aspose.pdf.engine.pdfobjects.PdfObjectReference;
 import org.aspose.pdf.engine.parser.PDFParser;
 import org.aspose.pdf.text.TextAbsorber;
+import org.aspose.pdf.text.TextFragmentAbsorber;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -151,9 +152,21 @@ public class PageCollection implements Iterable<Page> {
         if (absorber == null) {
             throw new IllegalArgumentException("Absorber must not be null");
         }
+        if (absorber instanceof TextFragmentAbsorber) {
+            ((TextFragmentAbsorber) absorber).visit(this);
+            return;
+        }
         for (Page page : this) {
             absorber.visit(page);
         }
+    }
+
+    /** Visits the annotations of every page with the supplied selector.
+     * @param selector the annotation selector
+     */
+    public void accept(AnnotationSelector selector) {
+        if (selector == null) throw new IllegalArgumentException("Selector must not be null");
+        for (Page page : this) page.accept(selector);
     }
 
     /**
@@ -172,20 +185,26 @@ public class PageCollection implements Iterable<Page> {
     }
 
     /**
-     * Creates a new page with standard A4 page bounds [0 0 595 842], adds it to the
-     * end of this collection, and returns it.
+     * Creates a page using the most frequent existing page size, adds it to the
+     * end of this collection, and returns it. If sizes tie, the first is used;
+     * an empty collection defaults to A4 [0 0 595 842].
      *
      * @return the newly created Page
      */
     public Page add() {
         PdfDictionary pageDict = new PdfDictionary();
         pageDict.set(PdfName.TYPE, PdfName.PAGE);
-        pageDict.set(PdfName.MEDIABOX, new Rectangle(0, 0, 595, 842).toPdfArray());
+        pageDict.set(PdfName.MEDIABOX, defaultPageBounds().toPdfArray());
         pageDict.set(PdfName.PARENT, pagesDict);
         Page page = new Page(pageDict, parser);
         page.setOwningDocument(owningDocument);
+        if (owningDocument != null) {
+            // A new page inherits the document's current defaults, independently
+            // of later page-specific or document-wide changes.
+            page.setPageInfo(owningDocument.getPageInfo().deepClone());
+        }
         pageCache.put(pageDict, page);
-        addToKids(pageDict, getKidsArray().size());
+        addToKids(pageDict, getKidsArray().size(), true);
         invalidateCache();
         LOG.fine(() -> "Added new default page, count=" + getCount());
         return page;
@@ -205,7 +224,7 @@ public class PageCollection implements Iterable<Page> {
         PdfDictionary pageDict = attached.getPdfDictionary();
         pageDict.set(PdfName.PARENT, pagesDict);
         pageCache.put(pageDict, attached);
-        addToKids(pageDict, getKidsArray().size());
+        addToKids(pageDict, getKidsArray().size(), false);
         invalidateCache();
         LOG.fine(() -> "Added existing page, count=" + getCount());
     }
@@ -240,10 +259,13 @@ public class PageCollection implements Iterable<Page> {
             throw new IllegalArgumentException("PageCollection must not be null");
         }
         java.util.Map<PdfDictionary, Integer> importedPages = new java.util.IdentityHashMap<>();
+        // add(page) invalidates the flattened cache. Recomputing size() for
+        // every page traverses the growing page tree repeatedly (quadratic for
+        // large merges); successful additions advance the index by one.
+        int targetIndex = size();
         for (Page page : otherPages) {
-            int targetIndexBefore = size();
             add(page);
-            importedPages.put(page.getPdfDictionary(), targetIndexBefore + 1);
+            importedPages.put(page.getPdfDictionary(), ++targetIndex);
         }
         if (owningDocument != null && !importedPages.isEmpty()) {
             Document foreignDocument = null;
@@ -286,7 +308,9 @@ public class PageCollection implements Iterable<Page> {
     }
 
     /**
-     * Inserts a new blank page (A4) at the given 1-based index and returns it.
+     * Inserts a blank page using the most frequent existing page size at the given
+     * 1-based index and returns it. Ties use the first size; an empty collection
+     * defaults to A4.
      *
      * @param index the 1-based index at which to insert the page
      * @return the newly created Page
@@ -301,16 +325,41 @@ public class PageCollection implements Iterable<Page> {
         }
         PdfDictionary pageDict = new PdfDictionary();
         pageDict.set(PdfName.TYPE, PdfName.PAGE);
-        pageDict.set(PdfName.MEDIABOX, new Rectangle(0, 0, 595, 842).toPdfArray());
+        pageDict.set(PdfName.MEDIABOX, defaultPageBounds().toPdfArray());
         Page page = new Page(pageDict, parser);
         page.setOwningDocument(owningDocument);
-        insertIntoTree(index, pageDict);
+        insertIntoTree(index, pageDict, true);
         invalidateCache();
         // Cache the newly-built Page wrapper so any subsequent get(N) returns
         // the same instance and any paragraphs / pageInfo mutations the caller
         // makes through the returned reference survive into save (PDFNEWNET-47713).
         pageCache.put(pageDict, page);
         return page;
+    }
+
+    private Rectangle defaultPageBounds() {
+        ensureFlattened();
+        // MediaBox is inheritable in the page tree (ISO 32000-1, 7.7.3.3).
+        // Count dimensions rather than origins; retain the first size on ties.
+        Map<List<Double>, Integer> counts = new java.util.LinkedHashMap<>();
+        for (Page page : flatPages) {
+            Rectangle bounds = page.getMediaBox();
+            if (bounds == null || bounds.getWidth() <= 0 || bounds.getHeight() <= 0) {
+                continue;
+            }
+            List<Double> size = java.util.Arrays.asList(bounds.getWidth(), bounds.getHeight());
+            counts.put(size, counts.getOrDefault(size, 0) + 1);
+        }
+        List<Double> selected = null;
+        int max = 0;
+        for (Map.Entry<List<Double>, Integer> entry : counts.entrySet()) {
+            if (entry.getValue() > max) {
+                selected = entry.getKey();
+                max = entry.getValue();
+            }
+        }
+        return selected == null ? new Rectangle(0, 0, 595, 842)
+                : new Rectangle(0, 0, selected.get(0), selected.get(1));
     }
 
     /**
@@ -334,7 +383,7 @@ public class PageCollection implements Iterable<Page> {
         Page attached = importIfForeign(page);
         PdfDictionary pageDict = attached.getPdfDictionary();
         pageCache.put(pageDict, attached);
-        insertIntoTree(index, pageDict);
+        insertIntoTree(index, pageDict, false);
         invalidateCache();
         LOG.fine(() -> "Inserted page at index " + index + ", count=" + getCount());
     }
@@ -626,19 +675,36 @@ public class PageCollection implements Iterable<Page> {
     /**
      * Adds a page dictionary to /Kids at the specified 0-based position and updates /Count.
      */
-    private void addToKids(PdfDictionary pageDict, int position) {
+    private void addToKids(PdfDictionary pageDict, int position, boolean newBlankPage) {
         PdfArray kids = getKidsArray();
-        kids.add(position, pageDict);
+        kids.add(position, pageTreeChild(pageDict, newBlankPage));
         updateCount(kids.size());
     }
 
-    private void insertIntoTree(int index, PdfDictionary pageDict) {
+    /**
+     * Registers a page before adding it to an existing document's tree.
+     * ISO 32000-1 Table 29 requires /Kids entries to be indirect references.
+     * New documents are handled by the new-document writer, which builds its
+     * own indirect page tree when saving; standalone collections have no owner.
+     */
+    private PdfBase pageTreeChild(PdfDictionary pageDict, boolean newBlankPage) {
+        if (owningDocument == null || parser == null) {
+            return pageDict;
+        }
+        Page page = pageCache.get(pageDict);
+        if (page == null) {
+            page = new Page(pageDict, parser);
+        }
+        return owningDocument.registerPageTreeChild(page, newBlankPage);
+    }
+
+    private void insertIntoTree(int index, PdfDictionary pageDict, boolean newBlankPage) {
         if (flatPages == null) {
             ensureFlattened();
         }
         if (flatPages.isEmpty() || index == flatPages.size() + 1) {
             pageDict.set(PdfName.PARENT, pagesDict);
-            addToKids(pageDict, getKidsArray().size());
+            addToKids(pageDict, getKidsArray().size(), newBlankPage);
             return;
         }
 
@@ -647,13 +713,13 @@ public class PageCollection implements Iterable<Page> {
         PdfDictionary parent = (PdfDictionary) resolveRef(targetPageDict.get(PdfName.PARENT));
         if (parent == null) {
             pageDict.set(PdfName.PARENT, pagesDict);
-            addToKids(pageDict, getKidsArray().size());
+            addToKids(pageDict, getKidsArray().size(), newBlankPage);
             return;
         }
         PdfBase kidsValue = resolveRef(parent.get(PdfName.KIDS));
         if (!(kidsValue instanceof PdfArray)) {
             pageDict.set(PdfName.PARENT, pagesDict);
-            addToKids(pageDict, getKidsArray().size());
+            addToKids(pageDict, getKidsArray().size(), newBlankPage);
             return;
         }
         PdfArray kids = (PdfArray) kidsValue;
@@ -666,11 +732,11 @@ public class PageCollection implements Iterable<Page> {
         }
         if (childPosition < 0) {
             pageDict.set(PdfName.PARENT, pagesDict);
-            addToKids(pageDict, getKidsArray().size());
+            addToKids(pageDict, getKidsArray().size(), newBlankPage);
             return;
         }
         pageDict.set(PdfName.PARENT, parent);
-        kids.add(childPosition, pageDict);
+        kids.add(childPosition, pageTreeChild(pageDict, newBlankPage));
         incrementCountsUpward(parent);
     }
 
@@ -827,8 +893,8 @@ public class PageCollection implements Iterable<Page> {
     }
 
     /**
-     * Recursively flattens a page tree node.
-     * /Type /Pages nodes have their /Kids recursed.
+     * Flattens a page tree node without using the Java call stack.
+     * /Type /Pages nodes have their /Kids traversed.
      * /Type /Page nodes are added as leaf pages.
      * <p>The {@code ancestors} set is treated as a traversal stack — a node is
      * added before descending and removed on the way out — so cycles
@@ -839,78 +905,103 @@ public class PageCollection implements Iterable<Page> {
      * @param ancestors identity set of /Pages ancestors currently on the stack
      */
     private void flattenNode(PdfDictionary node, java.util.Set<PdfDictionary> ancestors) {
-        if (ancestors.contains(node)) {
-            LOG.warning(() -> "Cyclic /Pages tree detected; skipping repeated node");
-            return;
-        }
-        String type = node.getType();
-        // A leaf /Page wins over a /Pages container — some malformed PDFs leave
-        // a stale /Kids on what is really a page leaf, and recursing into it
-        // would lose the page (or trigger a cycle further down). The /Type
-        // /Page tag and the page-content signature are both authoritative.
-        if ("Page".equals(type) || (!"Pages".equals(type) && looksLikePageCandidate(node))) {
-            flatPages.add(pageCache.computeIfAbsent(node, n -> {
-                Page p = new Page(n, parser);
-                p.setOwningDocument(owningDocument);
-                return p;
-            }));
-            return;
-        }
-        boolean looksLikePagesNode = "Pages".equals(type)
-                || (type == null && node.get(PdfName.KIDS) != null);
-        if (looksLikePagesNode) {
-            PdfBase kidsValue = node.get(PdfName.KIDS);
-            kidsValue = resolveRef(kidsValue);
-            if (!(kidsValue instanceof PdfArray)) {
-                if (looksLikePageCandidate(node)) {
+        java.util.ArrayDeque<Object> pending = new java.util.ArrayDeque<>();
+        pending.push(node);
+        while (!pending.isEmpty()) {
+            Object item = pending.pop();
+            if (item instanceof PageTreeExit) {
+                ancestors.remove(((PageTreeExit) item).node);
+                continue;
+            }
+            if (item instanceof PageTreeChildren) {
+                PageTreeChildren children = (PageTreeChildren) item;
+                if (children.index < children.kids.size()) {
+                    PdfBase child = resolveRef(children.kids.get(children.index++));
+                    pending.push(children);
+                    if (child instanceof PdfDictionary) {
+                        pending.push(child);
+                    } else {
+                        // A missing child can later be replaced by a placeholder.
+                        unresolvedKidSlots++;
+                        LOG.warning(() -> "Unexpected non-dictionary child in /Kids");
+                    }
+                }
+                continue;
+            }
+            node = (PdfDictionary) item;
+            if (ancestors.contains(node)) {
+                LOG.warning(() -> "Cyclic /Pages tree detected; skipping repeated node");
+                continue;
+            }
+            String type = node.getType();
+            // A leaf /Page wins over a /Pages container — some malformed PDFs leave
+            // a stale /Kids on what is really a page leaf, and recursing into it
+            // would lose the page (or trigger a cycle further down). The /Type
+            // /Page tag and the page-content signature are both authoritative.
+            if ("Page".equals(type) || (!"Pages".equals(type) && looksLikePageCandidate(node))) {
+                flatPages.add(pageCache.computeIfAbsent(node, n -> {
+                    Page p = new Page(n, parser);
+                    p.setOwningDocument(owningDocument);
+                    return p;
+                }));
+                continue;
+            }
+            boolean looksLikePagesNode = "Pages".equals(type)
+                    || (type == null && node.get(PdfName.KIDS) != null);
+            if (looksLikePagesNode) {
+                PdfBase kidsValue = node.get(PdfName.KIDS);
+                kidsValue = resolveRef(kidsValue);
+                if (!(kidsValue instanceof PdfArray)) {
+                    if (looksLikePageCandidate(node)) {
+                        flatPages.add(pageCache.computeIfAbsent(node, n -> {
+                            Page p = new Page(n, parser);
+                            p.setOwningDocument(owningDocument);
+                            return p;
+                        }));
+                        LOG.warning(() -> "Treating malformed /Pages node without /Kids as a leaf page");
+                        continue;
+                    }
+                    LOG.warning(() -> "/Pages node missing /Kids array");
+                    continue;
+                }
+                ancestors.add(node);
+                pending.push(new PageTreeExit(node));
+                pending.push(new PageTreeChildren((PdfArray) kidsValue));
+            } else if ("Page".equals(type)) {
+                flatPages.add(pageCache.computeIfAbsent(node, n -> {
+                    Page p = new Page(n, parser);
+                    p.setOwningDocument(owningDocument);
+                    return p;
+                }));
+            } else {
+                // Treat as a page if it looks like one (has /MediaBox but no /Type)
+                if (node.containsKey("MediaBox") || node.containsKey("Parent")) {
                     flatPages.add(pageCache.computeIfAbsent(node, n -> {
                         Page p = new Page(n, parser);
                         p.setOwningDocument(owningDocument);
                         return p;
                     }));
-                    LOG.warning(() -> "Treating malformed /Pages node without /Kids as a leaf page");
-                    return;
+                } else {
+                    LOG.fine(() -> "Skipping unknown node type: " + type);
                 }
-                LOG.warning(() -> "/Pages node missing /Kids array");
-                return;
             }
-            ancestors.add(node);
-            try {
-                PdfArray kids = (PdfArray) kidsValue;
-                for (int i = 0; i < kids.size(); i++) {
-                    PdfBase child = kids.get(i);
-                    child = resolveRef(child);
-                    if (child instanceof PdfDictionary) {
-                        flattenNode((PdfDictionary) child, ancestors);
-                    } else {
-                        // A /Kids slot whose child is null/free — the page object
-                        // is missing from the xref. Record the slot so the flatten
-                        // pass can later pad a blank placeholder for it (see
-                        // ensureFlattened) rather than silently dropping the page.
-                        unresolvedKidSlots++;
-                        LOG.warning(() -> "Unexpected non-dictionary child in /Kids");
-                    }
-                }
-            } finally {
-                ancestors.remove(node);
-            }
-        } else if ("Page".equals(type)) {
-            flatPages.add(pageCache.computeIfAbsent(node, n -> {
-                Page p = new Page(n, parser);
-                p.setOwningDocument(owningDocument);
-                return p;
-            }));
-        } else {
-            // Treat as a page if it looks like one (has /MediaBox but no /Type)
-            if (node.containsKey("MediaBox") || node.containsKey("Parent")) {
-                flatPages.add(pageCache.computeIfAbsent(node, n -> {
-                Page p = new Page(n, parser);
-                p.setOwningDocument(owningDocument);
-                return p;
-            }));
-            } else {
-                LOG.fine(() -> "Skipping unknown node type: " + type);
-            }
+        }
+    }
+
+    private static final class PageTreeExit {
+        private final PdfDictionary node;
+
+        private PageTreeExit(PdfDictionary node) {
+            this.node = node;
+        }
+    }
+
+    private static final class PageTreeChildren {
+        private final PdfArray kids;
+        private int index;
+
+        private PageTreeChildren(PdfArray kids) {
+            this.kids = kids;
         }
     }
 

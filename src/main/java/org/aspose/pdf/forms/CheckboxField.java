@@ -255,12 +255,35 @@ public class CheckboxField extends Field {
 
     @Override
     public void setValue(String value) {
+        String state = value != null && !"Off".equals(value) ? value : "Off";
         if (value != null && !"Off".equals(value)) {
             dict.set(PdfName.of("V"), PdfName.of(value));
             dict.set(PdfName.of("AS"), PdfName.of(value));
         } else {
             dict.set(PdfName.of("V"), PdfName.of("Off"));
             dict.set(PdfName.of("AS"), PdfName.of("Off"));
+        }
+        // ISO 32000-1, 12.7.4.2.3: each widget chooses its own appearance
+        // state from the field's value; widgets without that state are Off.
+        PdfArray kids = dict.getArray("Kids");
+        if (kids == null) return;
+        for (int i = 0; i < kids.size(); i++) {
+            PdfBase item = kids.get(i);
+            if (item instanceof PdfObjectReference) {
+                try {
+                    item = ((PdfObjectReference) item).dereference();
+                } catch (java.io.IOException e) {
+                    throw new java.io.UncheckedIOException("Cannot resolve checkbox widget", e);
+                }
+            }
+            if (!(item instanceof PdfDictionary)) continue;
+            PdfDictionary widget = (PdfDictionary) item;
+            PdfDictionary ap = widget.getDictionary("AP");
+            PdfDictionary normal = ap != null ? ap.getDictionary("N") : null;
+            PdfDictionary down = ap != null ? ap.getDictionary("D") : null;
+            boolean hasState = (normal != null && normal.containsKey(state))
+                    || (normal == null && down != null && down.containsKey(state));
+            widget.set(PdfName.of("AS"), PdfName.of(hasState ? state : "Off"));
         }
     }
 

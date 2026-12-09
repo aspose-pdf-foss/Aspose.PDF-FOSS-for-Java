@@ -15,10 +15,6 @@ import java.util.List;
  */
 public class SetRGBColor extends SetColorOperator {
 
-    private final double r;
-    private final double g;
-    private final double b;
-
     /**
      * Creates a SetRGBColor (rg) operator with the specified RGB components.
      *
@@ -28,9 +24,6 @@ public class SetRGBColor extends SetColorOperator {
      */
     public SetRGBColor(double r, double g, double b) {
         super("rg", Arrays.asList(num(r), num(g), num(b)));
-        this.r = r;
-        this.g = g;
-        this.b = b;
     }
 
     /**
@@ -43,9 +36,6 @@ public class SetRGBColor extends SetColorOperator {
      */
     public SetRGBColor(List<PdfBase> operands) {
         super("rg", operands);
-        this.r = (operands != null && operands.size() > 0) ? getNumber(operands.get(0)) : 0;
-        this.g = (operands != null && operands.size() > 1) ? getNumber(operands.get(1)) : 0;
-        this.b = (operands != null && operands.size() > 2) ? getNumber(operands.get(2)) : 0;
     }
 
     /**
@@ -54,7 +44,7 @@ public class SetRGBColor extends SetColorOperator {
      * @return the red value (0.0 to 1.0)
      */
     public double getR() {
-        return r;
+        return getOperands().size() > 0 ? getNumber(getOperands().get(0)) : 0;
     }
 
     /**
@@ -63,7 +53,7 @@ public class SetRGBColor extends SetColorOperator {
      * @return the green value (0.0 to 1.0)
      */
     public double getG() {
-        return g;
+        return getOperands().size() > 1 ? getNumber(getOperands().get(1)) : 0;
     }
 
     /**
@@ -72,6 +62,15 @@ public class SetRGBColor extends SetColorOperator {
      * @return the blue value (0.0 to 1.0)
      */
     public double getB() {
-        return b;
+        return getOperands().size() > 2 ? getNumber(getOperands().get(2)) : 0;
     }
+
+    /** @param r the red component */
+    public void setR(double r) { setOperand(0, num(r)); }
+
+    /** @param g the green component */
+    public void setG(double g) { setOperand(1, num(g)); }
+
+    /** @param b the blue component */
+    public void setB(double b) { setOperand(2, num(b)); }
 }

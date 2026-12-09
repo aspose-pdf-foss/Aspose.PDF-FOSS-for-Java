@@ -42,9 +42,6 @@ public class TextAbsorber {
     private static final java.util.regex.Pattern LETTER_SPACED_WORDS =
             java.util.regex.Pattern.compile(
                     "(?<!\\S)([\\p{L}\\p{N}](?:\\s+[\\p{L}\\p{N}]){2," + MAX_SPACED_TOKENS + "})(?!\\S)");
-    private static final java.util.regex.Pattern UPPERCASE_CHUNKS =
-            java.util.regex.Pattern.compile(
-                    "(?<!\\S)([\\p{Lu}\\p{N}]{1,3}(?:\\s+[\\p{Lu}\\p{N}]{1,3}){1," + MAX_SPACED_TOKENS + "})(?!\\S)");
     private static final java.util.regex.Pattern DUPLICATED_GLYPH_TOKEN =
             java.util.regex.Pattern.compile("(?<!\\S)[\\p{L}\\p{N}\\p{Punct}&&[^\\s]]{4,}(?!\\S)");
 
@@ -87,6 +84,12 @@ public class TextAbsorber {
             throw ex;
         }
 
+        appendExtractedText(page, fragments);
+    }
+
+    // The fragment absorber also needs the same decoded operators for search.
+    // Formatting a separate list leaves the source-order list available for it.
+    void appendExtractedText(Page page, List<TextFragment> fragments) {
         fragments = applySearchOptions(page, fragments);
 
         boolean rawMode = extractionOptions != null
@@ -116,6 +119,22 @@ public class TextAbsorber {
         double avgCharWidth = estimateAvgCharWidth(fragments, rotated);
         if (avgCharWidth <= 0) avgCharWidth = 5.0; // fallback
 
+        // For rotated text the advance axis is the unrotated Y coordinate.
+        // Measure indentation relative to the page's leftmost text, not the
+        // absolute origin of the rotated coordinate system (ISO 32000-1 §8.3).
+        double advanceOrigin = 0;
+        if (rotated) {
+            double minAdvance = Double.POSITIVE_INFINITY;
+            double sign = pageRot == 270 ? -1.0 : 1.0;
+            for (TextFragment f : fragments) {
+                Position p = f.getPosition();
+                if (p != null && Double.isFinite(p.getYIndent())) {
+                    minAdvance = Math.min(minAdvance, p.getYIndent() * sign);
+                }
+            }
+            if (Double.isFinite(minAdvance)) advanceOrigin = minAdvance;
+        }
+
         double lastY = Double.NaN;
         double lastEndX = 0;
         String lastText = null;
@@ -132,7 +151,7 @@ public class TextAbsorber {
             // flipped for 270° so "x increases as you read" holds in both cases.
             double advSign = pageRot == 270 ? -1.0 : 1.0;
             double y = pos != null ? (rotated ? pos.getXIndent() : pos.getYIndent()) : Double.NaN;
-            double x = pos != null ? (rotated ? pos.getYIndent() * advSign : pos.getXIndent()) : 0;
+            double x = pos != null ? (rotated ? pos.getYIndent() * advSign - advanceOrigin : pos.getXIndent()) : 0;
             // PDF stores RTL glyphs in visual (left-to-right display) order — to
             // recover logical Unicode order we reverse each Hebrew/Arabic run
             // within the fragment. Inside an RTL band, neutral-only fragments
@@ -145,6 +164,25 @@ public class TextAbsorber {
                     ? reverseString(rawText)
                     : reverseRtlRuns(rawText);
 
+            if (!rawMode && fragmentText.indexOf('\r') >= 0 && fragment.getSourceFont() != null
+                    && fragment.getSourceFont().getToUnicode() != null) {
+                // A single PDF character may map to a sequence of Unicode
+                // whitespace (ISO 32000-1 §9.10.3). Pure output represents
+                // such a whitespace glyph as one space; keep the decoded
+                // fragment intact for source-offset based editing and Raw mode.
+                for (String mapping : fragment.getSourceFont().getToUnicode().getMappings().values()) {
+                    if (mapping != null && mapping.length() > 1 && mapping.indexOf('\r') >= 0
+                            && mapping.indexOf(' ') >= 0
+                            && mapping.codePoints().allMatch(c -> Character.isWhitespace(c)
+                                    || Character.isSpaceChar(c))) {
+                        // PdfFont.decode already normalizes tab to a space for
+                        // simple fonts, so compare against the decoded form.
+                        fragmentText = fragmentText.replace(mapping, " ")
+                                .replace(mapping.replace('\t', ' '), " ");
+                    }
+                }
+            }
+
             // BUG-EXT-SPACE fix (Sprint 24): some fonts map the inter-word space
             // glyph to U+00A0 (NBSP). Java's \s regex does not treat NBSP as
             // whitespace, so callers normalizing with \s+ get "word word" instead
@@ -156,46 +194,38 @@ public class TextAbsorber {
                 fragmentText = fragmentText.replace(' ', ' ');
             }
 
+            // The first fragment on a page has no preceding text from which to
+            // infer a gap; its absolute page margin is not part of its contents.
+            if (!rawMode && rotated && Double.isNaN(lastY) && x > avgCharWidth * 2) {
+                int spaces = Math.min((int) Math.ceil(x / avgCharWidth), 80);
+                for (int s = 0; s < spaces; s++) extractedText.append(' ');
+            }
             if (extractedText.length() > 0 && !Double.isNaN(y) && !Double.isNaN(lastY)) {
                 if (Math.abs(y - lastY) > 2.0) {
                     // Different line — add newline
-                    extractedText.append('\n');
+                    extractedText.append(rawMode || rotated ? System.lineSeparator() : "\n");
                     // Add indentation spaces if x > left margin (layout reconstruction;
                     // Raw mode skips this — it emits text in content-stream order only)
                     if (!rawMode && x > avgCharWidth * 2) {
-                        int spaces = Math.min((int) (x / avgCharWidth), 80);
+                        int spaces = Math.min(rotated ? (int) Math.ceil(x / avgCharWidth)
+                                : (int) (x / avgCharWidth), 80);
                         for (int s = 0; s < spaces; s++) {
                             extractedText.append(' ');
                         }
                     }
                 } else if (x > lastEndX + avgCharWidth * getGapMultiplier(lastText, fragmentText)) {
-                    // Same line but gap — add proportional spaces (layout only).
-                    // Suppress the synthetic gap-space if the previous fragment
-                    // text was already a space (so the gap is already represented
-                    // by a real space character). This is needed for mixed-bidi
-                    // lines whose RTL sub-runs were reversed by
-                    // reverseConsecutiveRtlRuns: the original space fragment is
-                    // preserved at the run boundary, but the visit() loop sees
-                    // a jump in X from the previous fragment's right edge to the
-                    // newly-first reversed fragment's left edge and would
-                    // otherwise emit a second space (PDFNET_40273).
+                    // Same line but gap: in Pure mode account for a source
+                    // space without discarding the remainder of a wider gap.
+                    // RTL band reordering can itself cause a coordinate jump,
+                    // so keep the existing suppression there (PDFNET_40273).
                     boolean prevIsSpace = lastText != null
                             && !lastText.isEmpty()
                             && lastText.charAt(lastText.length() - 1) == ' ';
-                    if (!prevIsSpace) {
-                        double gap = x - lastEndX;
-                        int spaces = rawMode ? 1 : Math.min(Math.max(1, (int) (gap / avgCharWidth)), 40);
-                        for (int s = 0; s < spaces; s++) {
-                            extractedText.append(' ');
-                        }
+                    double gap = x - lastEndX;
+                    int spaces = rawMode ? 1 : Math.min(Math.max(1, (int) (gap / avgCharWidth)), 256);
+                    if (prevIsSpace) {
+                        spaces = rawMode || inRtlBand ? 0 : Math.max(0, spaces - 1);
                     }
-                }
-            } else if (!rawMode && (extractedText.length() == 0 || Double.isNaN(lastY))) {
-                // First fragment or first on new page — add indentation if needed.
-                // Skipped in Raw mode: Aspose.PDF's Raw output contains no leading
-                // position-based whitespace, only the glyphs themselves.
-                if (x > avgCharWidth * 2) {
-                    int spaces = Math.min((int) (x / avgCharWidth), 80);
                     for (int s = 0; s < spaces; s++) {
                         extractedText.append(' ');
                     }
@@ -215,7 +245,7 @@ public class TextAbsorber {
                 // (top for 90°, bottom for 270°), normalised by advSign so it
                 // stays comparable with the advance position `x` above.
                 if (fr != null && fr.getHeight() > 0) {
-                    lastEndX = (pageRot == 270 ? -fr.getLLY() : fr.getURY());
+                    lastEndX = (pageRot == 270 ? -fr.getLLY() : fr.getURY()) - advanceOrigin;
                 } else {
                     lastEndX = x + lastLine.length() * avgCharWidth;
                 }
@@ -686,10 +716,25 @@ public class TextAbsorber {
         }
         String left = lastText.trim();
         String right = currentText.trim();
+        // A visible gap between Han glyphs and an ASCII word can be narrower
+        // than the usual Latin word gap while still separating the two runs.
+        if (!left.isEmpty() && !right.isEmpty()) {
+            int leftCodePoint = left.codePointBefore(left.length());
+            int rightCodePoint = right.codePointAt(0);
+            boolean leftHan = Character.UnicodeScript.of(leftCodePoint) == Character.UnicodeScript.HAN;
+            boolean rightHan = Character.UnicodeScript.of(rightCodePoint) == Character.UnicodeScript.HAN;
+            boolean leftAscii = leftCodePoint < 128 && Character.isLetterOrDigit(leftCodePoint);
+            boolean rightAscii = rightCodePoint < 128 && Character.isLetterOrDigit(rightCodePoint);
+            if ((leftHan && rightAscii) || (leftAscii && rightHan)) {
+                return 0.2;
+            }
+        }
         if (left.length() == 1 && right.length() == 1
                 && Character.isLetterOrDigit(left.charAt(0))
                 && Character.isLetterOrDigit(right.charAt(0))) {
-            return 1.8;
+            // Individual glyphs can be positioned separately even inside a
+            // word. Their word gaps are often smaller than a full glyph width.
+            return 0.3;
         }
         return 0.5;
     }
@@ -756,17 +801,36 @@ public class TextAbsorber {
         if (textSearchOptions == null || fragments == null || fragments.isEmpty()) {
             return fragments;
         }
+        Rectangle pageBox = page.getRect();
+        double offsetX = pageBox == null ? 0 : pageBox.getLLX();
+        double offsetY = pageBox == null ? 0 : pageBox.getLLY();
         Rectangle clip = null;
         if (textSearchOptions.isLimitToPageBounds()) {
-            clip = page.getRect();
+            clip = pageBox == null ? null : new Rectangle(0, 0, pageBox.getWidth(), pageBox.getHeight());
         }
         if (textSearchOptions.getRectangle() != null) {
-            clip = intersect(clip, textSearchOptions.getRectangle());
+            // TextExtractor reports rectangles relative to the page box, but
+            // search areas are given in the page's PDF user-space coordinates.
+            Rectangle area = relativeToPage(textSearchOptions.getRectangle(), offsetX, offsetY);
+            if (clip != null) {
+                clip = intersect(clip, area);
+                if (clip == null) return java.util.Collections.emptyList();
+            } else {
+                clip = area;
+            }
         }
 
         Rectangle[] excludes = textSearchOptions.getExcludeRectangles();
         if (clip == null && (excludes == null || excludes.length == 0)) {
             return fragments;
+        }
+
+        Rectangle[] relativeExcludes = null;
+        if (excludes != null) {
+            relativeExcludes = new Rectangle[excludes.length];
+            for (int i = 0; i < excludes.length; i++) {
+                if (excludes[i] != null) relativeExcludes[i] = relativeToPage(excludes[i], offsetX, offsetY);
+            }
         }
 
         java.util.ArrayList<TextFragment> filtered = new java.util.ArrayList<>(fragments.size());
@@ -775,9 +839,9 @@ public class TextAbsorber {
             if (clip != null && rect != null && !rect.isIntersect(clip)) {
                 continue;
             }
-            if (rect != null && excludes != null) {
+            if (rect != null && relativeExcludes != null) {
                 boolean excluded = false;
-                for (Rectangle exclude : excludes) {
+                for (Rectangle exclude : relativeExcludes) {
                     if (exclude != null && rect.isIntersect(exclude)) {
                         excluded = true;
                         break;
@@ -790,6 +854,11 @@ public class TextAbsorber {
             filtered.add(fragment);
         }
         return filtered;
+    }
+
+    private Rectangle relativeToPage(Rectangle area, double offsetX, double offsetY) {
+        return new Rectangle(area.getLLX() - offsetX, area.getLLY() - offsetY,
+                area.getURX() - offsetX, area.getURY() - offsetY);
     }
 
     private Rectangle intersect(Rectangle first, Rectangle second) {
@@ -820,16 +889,9 @@ public class TextAbsorber {
                     java.util.regex.Matcher.quoteReplacement(maybeCollapseLetterSpacedRun(matcher.group(1))));
         }
         matcher.appendTail(sb);
-        String normalized = sb.toString();
-        java.util.regex.Matcher uppercaseMatcher = UPPERCASE_CHUNKS.matcher(normalized);
-        StringBuffer uppercaseSb = new StringBuffer();
-        while (uppercaseMatcher.find()) {
-            uppercaseMatcher.appendReplacement(uppercaseSb,
-                    java.util.regex.Matcher.quoteReplacement(
-                            maybeCollapseLetterSpacedRun(uppercaseMatcher.group(1))));
-        }
-        uppercaseMatcher.appendTail(uppercaseSb);
-        return uppercaseSb.toString();
+        // Short uppercase words and number/letter tokens can be ordinary text,
+        // so their source spaces cannot safely be treated as letter spacing.
+        return sb.toString();
     }
 
     /**
@@ -893,6 +955,13 @@ public class TextAbsorber {
         // compact numeric sequences.
         if (allDigits) {
             return token;
+        }
+        // A run of three or more identical characters can be intentional
+        // source text (for example masked part numbers such as CXXXXXXXX).
+        // Text alone cannot distinguish it from repeated painted glyphs.
+        for (int i = 2; i < token.length(); i++) {
+            if (token.charAt(i) == token.charAt(i - 1)
+                    && token.charAt(i) == token.charAt(i - 2)) return token;
         }
         StringBuilder collapsed = new StringBuilder(token.length());
         int pairCount = 0;

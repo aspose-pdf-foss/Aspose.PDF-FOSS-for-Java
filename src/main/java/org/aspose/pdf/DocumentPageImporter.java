@@ -36,6 +36,10 @@ public final class DocumentPageImporter {
      */
     private final PdfObjectCloner cloner;
 
+    /** Page roots already imported by this source-to-target importer. */
+    private final java.util.Set<PdfDictionary> importedRoots =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+
     /** Identity set of field dicts reachable from the source /AcroForm /Fields; lazily built. */
     private java.util.Set<PdfDictionary> sourceFormFields;
 
@@ -73,7 +77,11 @@ public final class DocumentPageImporter {
      */
     public Page importPage(Page sourcePage) throws IOException {
         if (sourcePage == null) throw new IllegalArgumentException("sourcePage must not be null");
+        // Content operators may contain unsaved text edits. Materialize them
+        // before copying the page dictionary and its /Contents stream.
+        sourcePage.flushContentsIfDirty();
         PdfDictionary srcDict = sourcePage.getPdfDictionary();
+        boolean repeated = !importedRoots.add(srcDict);
         // The shared cloner caches every visited source PdfBase so that fonts/
         // images/etc. shared across pages dedupe nicely on import. But that
         // cache must NOT span the page-root: importing the same source page
@@ -88,6 +96,21 @@ public final class DocumentPageImporter {
         cloner.forgetSource(srcDict);
         PdfDictionary clonedDict = cloner.clonePageDict(srcDict);
         materializeInheritedPageProperties(sourcePage, clonedDict);
+        if (repeated) {
+            // A page and its resources can change between imports. Snapshot the
+            // current content and governing resources together, while retaining
+            // shared-resource deduplication for ordinary first imports. See ISO
+            // 32000-1 sections 7.7.3.3 and 7.8.3.
+            PdfObjectCloner snapshot = new PdfObjectCloner(target::registerImportedObject);
+            PdfBase contents = srcDict.get(PdfName.CONTENTS);
+            if (contents != null) {
+                clonedDict.set(PdfName.CONTENTS, snapshot.cloneAny(contents));
+            }
+            Resources resources = sourcePage.getResources();
+            if (resources != null && resources.getPdfDictionary() != null) {
+                clonedDict.set(PdfName.RESOURCES, snapshot.cloneAny(resources.getPdfDictionary()));
+            }
+        }
         PdfObjectReference pageRef = target.registerImportedObject(clonedDict);
         remapAnnotations(srcDict, clonedDict, pageRef);
         promoteContentsToIndirect(clonedDict);

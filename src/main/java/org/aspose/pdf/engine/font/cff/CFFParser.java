@@ -42,6 +42,8 @@ public final class CFFParser {
     public final int[] charsetSids;
     /** True when the Top DICT carries a /ROS operator — a CID-keyed font. */
     public final boolean cidKeyed;
+    /** Glyph-space scale from the CFF Top DICT FontMatrix. */
+    public final double fontMatrixScale;
 
     /**
      * Parses a CFF stream.
@@ -84,6 +86,7 @@ public final class CFFParser {
         }
         byte[] topDictBytes = topDictIndex.entry(0);
         TopDict topDict = parseTopDict(topDictBytes);
+        this.fontMatrixScale = topDict.fontMatrixScale;
 
         // -- String INDEX --
         IndexData stringIndex = readIndex();
@@ -125,6 +128,7 @@ public final class CFFParser {
         int privateDictSize = 0;      // op 18 second operand
         int privateDictOffset = 0;    // op 18 first operand
         boolean hasRos = false;       // op 12-30: Registry-Ordering-Supplement (CID-keyed)
+        double fontMatrixScale = 0.001;
     }
 
     private static TopDict parseTopDict(byte[] dict) {
@@ -144,7 +148,7 @@ public final class CFFParser {
                 } else {
                     p++;
                 }
-                applyTopDictOp(t, op, operands, nOperands);
+                applyTopDictOp(t, op, operands, isReal, nOperands);
                 nOperands = 0;
             } else {
                 // operand
@@ -178,18 +182,31 @@ public final class CFFParser {
                   | ((dict[p + 3] & 0xFF) << 8) | (dict[p + 4] & 0xFF);
             return new long[]{v, 5, 0};
         } else if (b0 == 30) {
-            // BCD-coded real number — skip until trailing 0xf
+            // CFF DICT real operands use packed decimal nibbles (TN 5176, 4).
             int q = p + 1;
+            StringBuilder number = new StringBuilder();
+            boolean done = false;
             while (q < dict.length) {
                 int b = dict[q++] & 0xFF;
-                if ((b & 0x0F) == 0x0F || (b & 0xF0) == 0xF0) break;
+                for (int nibble : new int[]{b >>> 4, b & 15}) {
+                    if (nibble == 15) { done = true; break; }
+                    if (nibble <= 9) number.append((char) ('0' + nibble));
+                    else if (nibble == 10) number.append('.');
+                    else if (nibble == 11) number.append('E');
+                    else if (nibble == 12) number.append("E-");
+                    else if (nibble == 14) number.append('-');
+                }
+                if (done) break;
             }
-            return new long[]{0, q - p, 1};
+            double value;
+            try { value = Double.parseDouble(number.toString()); }
+            catch (NumberFormatException e) { value = 0; }
+            return new long[]{Double.doubleToRawLongBits(value), q - p, 1};
         }
         return null;
     }
 
-    private static void applyTopDictOp(TopDict t, int op, long[] operands, int n) {
+    private static void applyTopDictOp(TopDict t, int op, long[] operands, boolean[] isReal, int n) {
         switch (op) {
             case 15: if (n > 0) t.charsetOffset = (int) operands[0]; break;
             case 16: if (n > 0) t.encodingOffset = (int) operands[0]; break;
@@ -201,6 +218,20 @@ public final class CFFParser {
                 }
                 break;
             case 1206: if (n > 0) t.charStringType = (int) operands[0]; break;
+            case 1207:
+                if (n >= 6) {
+                    double scale = isReal[0] ? Double.longBitsToDouble(operands[0]) : operands[0];
+                    double yScale = isReal[3] ? Double.longBitsToDouble(operands[3]) : operands[3];
+                    double skewX = isReal[1] ? Double.longBitsToDouble(operands[1]) : operands[1];
+                    double skewY = isReal[2] ? Double.longBitsToDouble(operands[2]) : operands[2];
+                    double offsetX = isReal[4] ? Double.longBitsToDouble(operands[4]) : operands[4];
+                    double offsetY = isReal[5] ? Double.longBitsToDouble(operands[5]) : operands[5];
+                    // OpenType unitsPerEm represents a uniform scale only.
+                    if (Double.isFinite(scale) && scale > 0 && Math.abs(yScale - scale) < 1e-10
+                            && skewX == 0 && skewY == 0 && offsetX == 0 && offsetY == 0)
+                        t.fontMatrixScale = scale;
+                }
+                break;
             case 1230: t.hasRos = true; break;
             default: /* ignore */ break;
         }

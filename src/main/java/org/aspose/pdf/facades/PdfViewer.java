@@ -28,6 +28,7 @@ public class PdfViewer implements Printable, AutoCloseable {
     private static final Logger LOG = Logger.getLogger(PdfViewer.class.getName());
 
     private Document document;
+    private String password;
     private boolean autoResize = true;
     private boolean autoRotate = true;
     private boolean printPageDialog = true;
@@ -52,7 +53,7 @@ public class PdfViewer implements Printable, AutoCloseable {
      * @throws IOException if the file cannot be opened
      */
     public void bindPdf(String inputFile) throws IOException {
-        this.document = new Document(inputFile);
+        this.document = password == null ? new Document(inputFile) : new Document(inputFile, password);
     }
 
     /**
@@ -62,7 +63,7 @@ public class PdfViewer implements Printable, AutoCloseable {
      * @throws IOException if the stream cannot be read
      */
     public void bindPdf(InputStream stream) throws IOException {
-        this.document = new Document(stream);
+        this.document = password == null ? new Document(stream) : new Document(stream, password);
     }
 
     /**
@@ -82,6 +83,22 @@ public class PdfViewer implements Printable, AutoCloseable {
      */
     public void openPdfFile(String inputFile) throws IOException {
         bindPdf(inputFile);
+    }
+
+    /** Sets the password used when opening subsequent documents.
+     * @param password document password, or null for none */
+    public void setPassword(String password) { this.password = password; }
+
+    /** Returns the password configured for subsequent document opens.
+     * @return the configured password */
+    public String getPassword() { return password; }
+
+    /** Returns the number of pages in the current document.
+     * @return page count
+     * @throws IOException if the page tree cannot be read */
+    public int getPageCount() throws IOException {
+        if (document == null) throw new IllegalStateException("No document bound");
+        return document.getPages().getCount();
     }
 
     /**

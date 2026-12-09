@@ -26,6 +26,9 @@ public class PdfPageEditor implements java.io.Closeable {
 
     private Document document;
     private int[] processPages;
+    private PageSize outputPageSize;
+    private org.aspose.pdf.HorizontalAlignment horizontalAlignment = org.aspose.pdf.HorizontalAlignment.None;
+    private org.aspose.pdf.VerticalAlignment verticalAlignment = org.aspose.pdf.VerticalAlignment.None;
 
     private float zoom = 1.0f;
     private int moveDx = 0;
@@ -119,6 +122,92 @@ public class PdfPageEditor implements java.io.Closeable {
             LOG.fine("Set page " + pageNumber + " size to " + size);
         } catch (Exception e) {
             LOG.log(Level.WARNING, "Failed to set page size for page " + pageNumber, e);
+        }
+    }
+
+    /**
+     * Returns the output page size configured for the next save, or {@code null}
+     * when the original page sizes are retained.
+     *
+     * @return the configured output page size
+     */
+    public PageSize getPageSize() {
+        return outputPageSize;
+    }
+
+    /**
+     * Sets the page size applied to selected pages when this editor saves.
+     * Passing {@code null} retains their existing sizes.
+     *
+     * @param size the output page size, or {@code null}
+     * @throws IllegalArgumentException if a supplied dimension is not positive and finite
+     */
+    public void setPageSize(PageSize size) {
+        if (size != null && (!Double.isFinite(size.getWidth()) || !Double.isFinite(size.getHeight())
+                || size.getWidth() <= 0 || size.getHeight() <= 0)) {
+            throw new IllegalArgumentException("Page dimensions must be positive and finite");
+        }
+        outputPageSize = size;
+    }
+
+    private Integer outputRotation;
+
+    /** Sets the rotation applied to selected pages during save.
+     * @param rotation rotation in degrees, a multiple of 90 */
+    public void setRotation(int rotation) {
+        if (rotation % 90 != 0) throw new IllegalArgumentException("Rotation must be a multiple of 90");
+        outputRotation = ((rotation % 360) + 360) % 360;
+    }
+
+    /** Returns the configured rotation, or zero when none is configured.
+     * @return rotation in degrees */
+    public int getRotation() { return outputRotation == null ? 0 : outputRotation; }
+
+    /** Sets horizontal alignment of existing content on a resized page.
+     * @param alignment horizontal alignment */
+    public void setHorizontalAlignment(org.aspose.pdf.HorizontalAlignment alignment) {
+        horizontalAlignment = java.util.Objects.requireNonNull(alignment, "alignment");
+    }
+
+    /** Sets vertical alignment of existing content on a resized page.
+     * @param alignment vertical alignment */
+    public void setVerticalAlignment(org.aspose.pdf.VerticalAlignment alignment) {
+        verticalAlignment = java.util.Objects.requireNonNull(alignment, "alignment");
+    }
+
+    private void applyAlignment() throws IOException {
+        if (outputPageSize == null) return;
+        for (int number : processPages != null ? processPages : allPageNumbers()) {
+            Page page = document.getPages().get(number);
+            Rectangle box = page.getMediaBox();
+            double dx = outputPageSize.getWidth() - box.getWidth();
+            double dy = outputPageSize.getHeight() - box.getHeight();
+            double x = horizontalAlignment == org.aspose.pdf.HorizontalAlignment.Right ? dx
+                    : horizontalAlignment == org.aspose.pdf.HorizontalAlignment.Center ? dx / 2 : 0;
+            double y = verticalAlignment == org.aspose.pdf.VerticalAlignment.Top ? dy
+                    : verticalAlignment == org.aspose.pdf.VerticalAlignment.Center ? dy / 2 : 0;
+            if (x != 0 || y != 0) wrapPageContent(page, 1, 0, 0, 1, x, y);
+        }
+    }
+
+    private void applyOutputRotation() throws IOException {
+        if (outputRotation == null) return;
+        for (int page : processPages != null ? processPages : allPageNumbers())
+            document.getPages().get(page).setRotation(outputRotation);
+    }
+
+    /** Applies the configured output page geometry to the selected pages. */
+    private void applyOutputPageSize() throws IOException {
+        if (outputPageSize == null) return;
+        int[] pages = processPages != null ? processPages : allPageNumbers();
+        for (int pageNum : pages) {
+            Page page = document.getPages().get(pageNum);
+            double width = outputPageSize.getWidth();
+            double height = outputPageSize.getHeight();
+            page.setPageSize(width, height);
+            // ISO 32000-1 §14.11.2: an existing CropBox would otherwise
+            // restrict the visible result even after the MediaBox is enlarged.
+            page.setCropBox(new Rectangle(0, 0, width, height));
         }
     }
 
@@ -399,6 +488,9 @@ public class PdfPageEditor implements java.io.Closeable {
     public boolean save(String outputFile) {
         try {
             applyPendingTransform();
+            applyAlignment();
+            applyOutputPageSize();
+            applyOutputRotation();
             document.requestFullRewrite();
             document.save(outputFile);
             return true;
@@ -417,6 +509,9 @@ public class PdfPageEditor implements java.io.Closeable {
     public boolean save(OutputStream outputStream) {
         try {
             applyPendingTransform();
+            applyAlignment();
+            applyOutputPageSize();
+            applyOutputRotation();
             document.requestFullRewrite();
             document.save(outputStream);
             return true;

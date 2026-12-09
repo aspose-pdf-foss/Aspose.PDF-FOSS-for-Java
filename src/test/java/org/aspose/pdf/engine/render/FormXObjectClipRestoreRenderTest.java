@@ -30,6 +30,10 @@ public class FormXObjectClipRestoreRenderTest {
      * by {@code pageTail}; the Form XObject's content stream is {@code form}.
      */
     private static byte[] pdfWithForm(String form, String pageTail) {
+        return pdfWithForm(form, pageTail, "0 0 300 300");
+    }
+
+    private static byte[] pdfWithForm(String form, String pageTail, String bbox) {
         String pageContent = "q /F1 Do Q\n" + pageTail;
         StringBuilder body = new StringBuilder("%PDF-1.4\n");
         String[] objs = {
@@ -39,7 +43,7 @@ public class FormXObjectClipRestoreRenderTest {
                         + "/Resources << /XObject << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n",
                 "4 0 obj\n<< /Length " + pageContent.length() + " >>\nstream\n"
                         + pageContent + "\nendstream\nendobj\n",
-                "5 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 300 300] /Length "
+                "5 0 obj\n<< /Type /XObject /Subtype /Form /BBox [" + bbox + "] /Length "
                         + form.length() + " >>\nstream\n" + form + "\nendstream\nendobj\n"
         };
         int[] offsets = new int[objs.length];
@@ -107,5 +111,18 @@ public class FormXObjectClipRestoreRenderTest {
         BufferedImage img = render(form, tail);
         assertTrue(inkIn(img, 155, 155, 40, 40) > 100,
                 "page content after Do must not inherit the form's leftover clip");
+    }
+
+    @Test
+    public void formBoundsClipContentAndSurviveGraphicsStateRestore() throws Exception {
+        byte[] pdf = pdfWithForm("q Q 0 0 0 rg 0 0 300 300 re f", "", "50 50 150 150");
+        try (Document doc = new Document(new ByteArrayInputStream(pdf))) {
+            ByteArrayOutputStream png = new ByteArrayOutputStream();
+            new PngDevice(new Resolution(72)).process(doc.getPages().get(1), png);
+            BufferedImage img = ImageIO.read(new ByteArrayInputStream(png.toByteArray()));
+            assertTrue(inkIn(img, 60, 60, 80, 80) > 6000);
+            assertTrue(inkIn(img, 180, 180, 50, 50) == 0,
+                    "form paint must not extend outside the transformed BBox");
+        }
     }
 }

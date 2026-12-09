@@ -411,6 +411,39 @@ public class PdfBookmarkEditor implements AutoCloseable {
         return result;
     }
 
+    /** Extracts children of bookmarks whose title matches the supplied bookmark.
+     * @param bookmark bookmark containing the title to match
+     * @return child bookmarks of matching entries */
+    public Bookmarks extractBookmarks(Bookmark bookmark) {
+        Bookmarks result = new Bookmarks();
+        if (bookmark == null || bookmark.getTitle() == null) return result;
+        for (Bookmark match : extractBookmarks(bookmark.getTitle())) result.addAll(match.getChildItems());
+        return result;
+    }
+
+    /** Changes every bookmark title equal to the supplied source title.
+     * @param sourceTitle title to find
+     * @param destinationTitle replacement title
+     * @return true if at least one bookmark was changed */
+    public boolean modifyBookmarks(String sourceTitle, String destinationTitle) {
+        if (document == null || sourceTitle == null || destinationTitle == null) return false;
+        try {
+            boolean changed = false;
+            for (OutlineItemCollection item : document.getOutlines()) changed |= modifyBookmark(item, sourceTitle, destinationTitle);
+            return changed;
+        } catch (Exception e) {
+            LOG.log(Level.WARNING, "Failed to modify bookmarks", e);
+            return false;
+        }
+    }
+
+    private boolean modifyBookmark(OutlineItemCollection item, String sourceTitle, String destinationTitle) {
+        boolean changed = sourceTitle.equals(item.getTitle());
+        if (changed) item.setTitle(destinationTitle);
+        for (OutlineItemCollection child : item) changed |= modifyBookmark(child, sourceTitle, destinationTitle);
+        return changed;
+    }
+
     /**
      * Recursively collects bookmarks matching the specified title.
      */
@@ -450,6 +483,75 @@ public class PdfBookmarkEditor implements AutoCloseable {
     }
 
     /**
+     * Adds a bookmark and its descendants to the document outline.
+     * Explicit and named GoTo destinations are retained. A positive page
+     * number without an explicit destination selects the page with an XYZ view.
+     *
+     * @param bookmark root of the bookmark subtree
+     * @return true if the complete subtree was added
+     */
+    public boolean createBookmarks(Bookmark bookmark) {
+        if (document == null || bookmark == null) return false;
+        try {
+            OutlineCollection outlines = document.getOutlines();
+            java.util.Set<Bookmark> ancestors = java.util.Collections.newSetFromMap(
+                    new java.util.IdentityHashMap<>());
+            OutlineItemCollection item = buildBookmarkTree(bookmark, outlines, ancestors, 0);
+            outlines.add(item);
+            return true;
+        } catch (Exception e) {
+            LOG.log(Level.WARNING, "Failed to create bookmark tree", e);
+            return false;
+        }
+    }
+
+    private OutlineItemCollection buildBookmarkTree(Bookmark bookmark, OutlineCollection outlines,
+                                                     java.util.Set<Bookmark> ancestors, int depth)
+            throws IOException {
+        if (bookmark == null || depth > 256 || !ancestors.add(bookmark)) {
+            throw new IllegalArgumentException("Bookmark tree contains a cycle or is too deep");
+        }
+        String action = bookmark.getAction();
+        if (action != null && !action.isEmpty() && !"GoTo".equalsIgnoreCase(action)) {
+            throw new IllegalArgumentException("Unsupported bookmark action: " + action);
+        }
+        OutlineItemCollection item = new OutlineItemCollection(outlines);
+        item.setTitle(bookmark.getTitle());
+        if (bookmark.getNamedDestination() != null) {
+            item.setAction(new GoToAction(new org.aspose.pdf.NamedDestination(
+                    document, bookmark.getNamedDestination())));
+        } else if (bookmark.getDestination() != null) {
+            item.setAction(new GoToAction(bookmark.getDestination()));
+        } else if (bookmark.getPageNumber() > 0) {
+            item.setAction(new GoToAction(document.getPages().get(bookmark.getPageNumber())));
+        }
+        for (Bookmark child : bookmark.getChildItems()) {
+            item.add(buildBookmarkTree(child, outlines, ancestors, depth + 1));
+        }
+        ancestors.remove(bookmark);
+        return item;
+    }
+
+    /** Creates bookmarks for several pages.
+     * @param titles bookmark titles
+     * @param pageNumbers corresponding 1-based page numbers
+     * @return true if all bookmarks were created */
+    public boolean createBookmarkOfPage(String[] titles, int[] pageNumbers) {
+        if (document == null || titles == null || pageNumbers == null || titles.length != pageNumbers.length) return false;
+        try {
+            int count = document.getPages().getCount();
+            for (int i = 0; i < titles.length; i++)
+                if (titles[i] == null || pageNumbers[i] < 1 || pageNumbers[i] > count) return false;
+            for (int i = 0; i < titles.length; i++)
+                if (!createBookmarkOfPage(titles[i], pageNumbers[i])) return false;
+            return true;
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "Failed to create bookmarks", e);
+            return false;
+        }
+    }
+
+    /**
      * Deletes all bookmarks from the document.
      *
      * @return {@code true} on success
@@ -475,23 +577,24 @@ public class PdfBookmarkEditor implements AutoCloseable {
     public boolean deleteBookmarks(String title) {
         try {
             OutlineCollection outlines = document.getOutlines();
-            List<Integer> toDelete = new ArrayList<>();
-            int index = 0;
-            for (OutlineItemCollection item : outlines) {
-                index++;
-                if (title.equals(item.getTitle())) {
-                    toDelete.add(index);
-                }
+            for (int i = outlines.getCount(); i >= 1; i--) {
+                OutlineItemCollection item = outlines.get(i);
+                if (title.equals(item.getTitle())) outlines.delete(i);
+                else deleteChildBookmarks(item, title);
             }
-            // Delete in reverse order to preserve indices
-            for (int i = toDelete.size() - 1; i >= 0; i--) {
-                outlines.delete(toDelete.get(i));
-            }
-            LOG.fine("Deleted " + toDelete.size() + " bookmarks with title '" + title + "'");
+            LOG.fine("Deleted bookmarks with title '" + title + "'");
             return true;
         } catch (Exception e) {
             LOG.log(Level.WARNING, "Failed to delete bookmarks by title: " + title, e);
             return false;
+        }
+    }
+
+    private void deleteChildBookmarks(OutlineItemCollection parent, String title) {
+        for (int i = parent.getCount(); i >= 1; i--) {
+            OutlineItemCollection child = parent.get(i);
+            if (title.equals(child.getTitle())) parent.delete(i);
+            else deleteChildBookmarks(child, title);
         }
     }
 
@@ -528,7 +631,7 @@ public class PdfBookmarkEditor implements AutoCloseable {
         try {
             PdfAction action = item.getAction();
             if (action != null) {
-                bm.setAction(action.toString());
+                bm.setAction(action instanceof GoToAction ? "GoTo" : action.toString());
                 // Try to extract page number from GoToAction
                 if (action instanceof GoToAction) {
                     ExplicitDestination actionDest = ((GoToAction) action).getDestination();
@@ -543,10 +646,47 @@ public class PdfBookmarkEditor implements AutoCloseable {
         } catch (Exception e) {
             LOG.log(Level.FINE, "Could not read action for bookmark: " + item.getTitle(), e);
         }
+        // Keep unresolved names too: GoToAction.getDestination() only returns
+        // explicit destinations, whereas a named target need not exist yet.
+        String named = namedDestination(item.getPdfDictionary().get("Dest"));
+        if (named == null) {
+            org.aspose.pdf.engine.pdfobjects.PdfBase action = item.getPdfDictionary().get("A");
+            try {
+                if (action instanceof org.aspose.pdf.engine.pdfobjects.PdfObjectReference) {
+                    action = ((org.aspose.pdf.engine.pdfobjects.PdfObjectReference) action).dereference();
+                }
+                if (action instanceof org.aspose.pdf.engine.pdfobjects.PdfDictionary) {
+                    org.aspose.pdf.engine.pdfobjects.PdfDictionary dict =
+                            (org.aspose.pdf.engine.pdfobjects.PdfDictionary) action;
+                    if ("GoTo".equals(dict.getNameAsString("S"))) named = namedDestination(dict.get("D"));
+                }
+            } catch (IOException e) {
+                LOG.log(Level.FINE, "Could not read named bookmark action", e);
+            }
+        }
+        if (named != null) bm.setNamedDestination(named);
         // Recurse into children
         for (OutlineItemCollection child : item) {
             bm.getChildItems().add(convertOutline(child));
         }
         return bm;
+    }
+
+    private String namedDestination(org.aspose.pdf.engine.pdfobjects.PdfBase value) {
+        try {
+            if (value instanceof org.aspose.pdf.engine.pdfobjects.PdfObjectReference) {
+                value = ((org.aspose.pdf.engine.pdfobjects.PdfObjectReference) value).dereference();
+            }
+        } catch (IOException e) {
+            LOG.log(Level.FINE, "Could not read named bookmark destination", e);
+            return null;
+        }
+        if (value instanceof org.aspose.pdf.engine.pdfobjects.PdfString) {
+            return ((org.aspose.pdf.engine.pdfobjects.PdfString) value).getString();
+        }
+        if (value instanceof org.aspose.pdf.engine.pdfobjects.PdfName) {
+            return ((org.aspose.pdf.engine.pdfobjects.PdfName) value).getName();
+        }
+        return null;
     }
 }

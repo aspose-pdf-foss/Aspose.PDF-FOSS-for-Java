@@ -15,6 +15,7 @@ import javax.imageio.stream.ImageOutputStream;
 import java.awt.Graphics2D;
 import java.awt.image.WritableRaster;
 import java.awt.image.BufferedImage;
+import java.awt.image.IndexColorModel;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.Iterator;
@@ -33,7 +34,7 @@ public class TiffDevice {
     private static final Logger LOG = Logger.getLogger(TiffDevice.class.getName());
 
     private final Resolution resolution;
-    private final TiffSettings settings;
+    private TiffSettings settings;
     private final int explicitWidth;
     private final int explicitHeight;
 
@@ -119,9 +120,12 @@ public class TiffDevice {
     /**
      * Returns the TIFF settings used by this device.
      *
-     * @return the settings, or {@code null} if using defaults
+     * @return the mutable TIFF settings, created on first access if necessary
      */
     public TiffSettings getSettings() {
+        if (settings == null) {
+            settings = new TiffSettings();
+        }
         return settings;
     }
 
@@ -178,7 +182,8 @@ public class TiffDevice {
 
             boolean first = true;
 
-            boolean binary = isBiLevelCompression();
+            boolean binary = isBiLevelCompression()
+                    || (settings != null && settings.getDepth() == ColorDepth.Format1bpp);
             PdfPageRenderer renderer = new PdfPageRenderer();
             for (int i = fromPage; i <= toPage; i++) {
                 Page page = document.getPages().get(i);
@@ -187,8 +192,8 @@ public class TiffDevice {
                     image = resizeTo(image, explicitWidth, explicitHeight);
                 }
 
-                // CCITT T.4/T.6 require 1-bit (bi-level) images; everything else uses RGB.
-                BufferedImage out = binary ? toBinary(image) : toRGB(image);
+                // CCITT requires bi-level data; the caller may also request it with LZW.
+                BufferedImage out = prepareImage(image, binary);
                 IIOMetadata md = buildMetadata(writer, param, out, resolution);
 
                 if (first) {
@@ -226,7 +231,8 @@ public class TiffDevice {
         if (explicitWidth > 0 && explicitHeight > 0) {
             image = resizeTo(image, explicitWidth, explicitHeight);
         }
-        BufferedImage rgb = toRGB(image);
+        BufferedImage rgb = prepareImage(image, isBiLevelCompression()
+                || (settings != null && settings.getDepth() == ColorDepth.Format1bpp));
 
         if (!ImageIO.write(rgb, "TIFF", output)) {
             throw new IOException("No TIFF ImageIO writer available");
@@ -240,6 +246,20 @@ public class TiffDevice {
      */
     public Resolution getResolution() {
         return resolution;
+    }
+
+    private BufferedImage prepareImage(BufferedImage image, boolean binary) {
+        if (binary) return toBinary(image);
+        if (settings != null && settings.getDepth() == ColorDepth.Format8bpp) return toIndexed(image, 8);
+        if (settings != null && settings.getDepth() == ColorDepth.Format4bpp) return toIndexed(image, 4);
+        if (settings != null && settings.getDepth() == ColorDepth.Format32bpp) {
+            if (image.getType() == BufferedImage.TYPE_INT_ARGB) return image;
+            BufferedImage argb = new BufferedImage(image.getWidth(), image.getHeight(), BufferedImage.TYPE_INT_ARGB);
+            Graphics2D graphics = argb.createGraphics();
+            try { graphics.drawImage(image, 0, 0, null); } finally { graphics.dispose(); }
+            return argb;
+        }
+        return toRGB(image);
     }
 
     /**
@@ -342,6 +362,31 @@ public class TiffDevice {
         g.drawImage(src, 0, 0, targetW, targetH, null);
         g.dispose();
         return scaled;
+    }
+
+    private static BufferedImage toIndexed(BufferedImage src, int bits) {
+        BufferedImage indexed;
+        if (bits == 8) {
+            indexed = new BufferedImage(src.getWidth(), src.getHeight(), BufferedImage.TYPE_BYTE_INDEXED);
+        } else {
+            // A 16-colour RGB palette supplies the 4-bit indexed TIFF sample model.
+            byte[] red = new byte[16], green = new byte[16], blue = new byte[16];
+            for (int i = 0; i < 16; i++) {
+                int intensity = (i & 8) == 0 ? 128 : 255;
+                red[i] = (byte) ((i & 4) == 0 ? 0 : intensity);
+                green[i] = (byte) ((i & 2) == 0 ? 0 : intensity);
+                blue[i] = (byte) ((i & 1) == 0 ? 0 : intensity);
+            }
+            red[8] = green[8] = blue[8] = (byte) 192;
+            IndexColorModel palette = new IndexColorModel(4, 16, red, green, blue);
+            indexed = new BufferedImage(src.getWidth(), src.getHeight(), BufferedImage.TYPE_BYTE_BINARY, palette);
+        }
+        Graphics2D g = indexed.createGraphics();
+        g.setColor(java.awt.Color.WHITE);
+        g.fillRect(0, 0, indexed.getWidth(), indexed.getHeight());
+        g.drawImage(src, 0, 0, null);
+        g.dispose();
+        return indexed;
     }
 
     private BufferedImage toRGB(BufferedImage src) {

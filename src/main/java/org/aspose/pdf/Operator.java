@@ -34,6 +34,8 @@ public class Operator {
 
     private final String name;
     private final List<PdfBase> operands;
+    private Runnable changeListener;
+    private java.util.Set<Runnable> additionalChangeListeners;
     private int index = -1;
 
     /**
@@ -48,9 +50,7 @@ public class Operator {
             throw new IllegalArgumentException("Operator name must not be null or empty");
         }
         this.name = name;
-        this.operands = operands != null
-                ? Collections.unmodifiableList(new ArrayList<>(operands))
-                : Collections.emptyList();
+        this.operands = operands != null ? new ArrayList<>(operands) : new ArrayList<>();
     }
 
     /**
@@ -98,7 +98,45 @@ public class Operator {
      * @return the operands
      */
     public List<PdfBase> getOperands() {
-        return operands;
+        return Collections.unmodifiableList(operands);
+    }
+
+    /** Replaces an operand and notifies collections containing this operator. */
+    protected final void setOperand(int index, PdfBase value) {
+        if (index < 0) throw new IllegalArgumentException("Operand index must be non-negative");
+        while (operands.size() <= index) operands.add(PdfInteger.valueOf(0));
+        operands.set(index, Objects.requireNonNull(value, "operand"));
+        if (changeListener != null) changeListener.run();
+        if (additionalChangeListeners != null) {
+            for (Runnable listener : new ArrayList<>(additionalChangeListeners)) listener.run();
+        }
+    }
+
+    void addChangeListener(Runnable listener) {
+        if (changeListener == null) {
+            changeListener = listener;
+        } else if (changeListener != listener) {
+            if (additionalChangeListeners == null) {
+                additionalChangeListeners = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            }
+            additionalChangeListeners.add(listener);
+        }
+    }
+
+    void removeChangeListener(Runnable listener) {
+        if (changeListener == listener) {
+            changeListener = null;
+            if (additionalChangeListeners != null && !additionalChangeListeners.isEmpty()) {
+                java.util.Iterator<Runnable> iterator = additionalChangeListeners.iterator();
+                changeListener = iterator.next();
+                iterator.remove();
+            }
+        } else if (additionalChangeListeners != null) {
+            additionalChangeListeners.remove(listener);
+        }
+        if (additionalChangeListeners != null && additionalChangeListeners.isEmpty()) {
+            additionalChangeListeners = null;
+        }
     }
 
     /**

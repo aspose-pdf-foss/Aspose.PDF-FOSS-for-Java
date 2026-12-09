@@ -1,7 +1,9 @@
 package org.aspose.pdf;
 
 import org.aspose.pdf.engine.pdfobjects.PdfArray;
+import org.aspose.pdf.engine.pdfobjects.PdfBase;
 import org.aspose.pdf.engine.pdfobjects.PdfFloat;
+import org.aspose.pdf.engine.pdfobjects.PdfInteger;
 
 import java.util.Objects;
 import java.util.logging.Logger;
@@ -32,10 +34,28 @@ public class Rectangle {
      * @param ury upper-right y coordinate
      */
     public Rectangle(double llx, double lly, double urx, double ury) {
-        this.llx = llx;
-        this.lly = lly;
-        this.urx = urx;
-        this.ury = ury;
+        this(llx, lly, urx, ury, true);
+    }
+
+    /**
+     * Creates a rectangle, optionally normalizing reversed corner coordinates.
+     *
+     * @param llx first x coordinate
+     * @param lly first y coordinate
+     * @param urx second x coordinate
+     * @param ury second y coordinate
+     * @param normalize whether to reorder reversed coordinates
+     * @throws IllegalArgumentException if corners are reversed and normalization is disabled
+     */
+    public Rectangle(double llx, double lly, double urx, double ury, boolean normalize) {
+        if (!normalize && (llx > urx || lly > ury)) {
+            throw new IllegalArgumentException("Rectangle coordinates are reversed");
+        }
+        // A rectangle is specified by diagonally opposite corners; ISO 32000-1, 7.9.5.
+        this.llx = normalize ? Math.min(llx, urx) : llx;
+        this.lly = normalize ? Math.min(lly, ury) : lly;
+        this.urx = normalize ? Math.max(llx, urx) : urx;
+        this.ury = normalize ? Math.max(lly, ury) : ury;
         LOG.finer(() -> "Rectangle created: [" + llx + ", " + lly + ", " + urx + ", " + ury + "]"); // per-object trace: debug level (Sprint 32 A)
     }
 
@@ -108,11 +128,17 @@ public class Rectangle {
             throw new IllegalArgumentException("Rectangle PdfArray must have exactly 4 elements, got " + array.size());
         }
         return new Rectangle(
-                array.getFloat(0, 0f),
-                array.getFloat(1, 0f),
-                array.getFloat(2, 0f),
-                array.getFloat(3, 0f)
+                doubleValue(array.get(0)),
+                doubleValue(array.get(1)),
+                doubleValue(array.get(2)),
+                doubleValue(array.get(3))
         );
+    }
+
+    private static double doubleValue(PdfBase value) {
+        if (value instanceof PdfFloat) return ((PdfFloat) value).doubleValue();
+        if (value instanceof PdfInteger) return ((PdfInteger) value).longValue();
+        return 0;
     }
 
     /**

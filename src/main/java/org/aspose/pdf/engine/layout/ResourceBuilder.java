@@ -95,10 +95,25 @@ public class ResourceBuilder {
      * @return the resource name (e.g. {@code "F2"}), or {@code null}
      */
     public String addEmbeddedFont(org.aspose.pdf.text.Font font) {
+        return addEmbeddedFont(font, false);
+    }
+
+    /**
+     * Registers an embedded Unicode font with per-glyph advance widths.
+     *
+     * @param font font program used to encode the text
+     * @return the resource name, or null if the font cannot be loaded
+     */
+    public String addUnicodeFont(org.aspose.pdf.text.Font font) {
+        return addEmbeddedFont(font, true);
+    }
+
+    private String addEmbeddedFont(org.aspose.pdf.text.Font font, boolean useActualWidths) {
         if (font == null || font.getFontData() == null || font.getFontData().length == 0) {
             return null;
         }
-        String key = "EMBED:" + (font.getName() != null ? font.getName() : "anon")
+        String key = (useActualWidths ? "UNICODE:" : "EMBED:")
+                + (font.getName() != null ? font.getName() : "anon")
                 + "@" + System.identityHashCode(font);
         String existing = fontNameToResource.get(key);
         if (existing != null) return existing;
@@ -117,7 +132,9 @@ public class ResourceBuilder {
             org.aspose.pdf.engine.font.ttf.Type0FontBuilder.Result built =
                     org.aspose.pdf.engine.font.ttf.Type0FontBuilder.isOpenTypeCff(ttf)
                             ? org.aspose.pdf.engine.font.ttf.Type0FontBuilder.buildOpenType(fontName, ttf)
-                            : org.aspose.pdf.engine.font.ttf.Type0FontBuilder.build(fontName, ttf);
+                            : (useActualWidths
+                                    ? org.aspose.pdf.engine.font.ttf.Type0FontBuilder.buildLatin(fontName, ttf)
+                                    : org.aspose.pdf.engine.font.ttf.Type0FontBuilder.build(fontName, ttf));
             fontCounter++;
             String resourceName = "F" + fontCounter;
             fonts.put(resourceName, built.type0Font);

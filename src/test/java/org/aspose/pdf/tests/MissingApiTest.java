@@ -217,6 +217,74 @@ public class MissingApiTest {
     }
 
     @Test
+    public void testPdfExtractorPageTextsMatchDocumentTextAcrossRepeatedExtractions() throws IOException {
+        byte[] pdf;
+        try (Document document = new Document(); ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            document.getPages().add().getParagraphs().add(new TextFragment("First page"));
+            document.getPages().add();
+            document.getPages().add().getParagraphs().add(new TextFragment("Third page"));
+            document.save(output);
+            pdf = output.toByteArray();
+        }
+
+        try (PdfExtractor extractor = new PdfExtractor()) {
+            extractor.bindPdf(new java.io.ByteArrayInputStream(pdf));
+            for (int mode : new int[] {0, 1}) {
+                extractor.setExtractTextMode(mode);
+                extractor.setStartPage(1);
+                extractor.setEndPage(3);
+                extractor.extractText(java.nio.charset.StandardCharsets.UTF_8);
+                StringBuilder pages = new StringBuilder();
+                for (int page = 1; page <= 3; page++) {
+                    assertTrue(extractor.hasNextPageText());
+                    ByteArrayOutputStream output = new ByteArrayOutputStream();
+                    extractor.getNextPageText(output);
+                    String pageText = output.toString("UTF-8");
+                    if (page == 1) assertTrue(pageText.contains("First page"));
+                    if (page == 2) assertEquals("", pageText);
+                    if (page == 3) assertTrue(pageText.contains("Third page"));
+                    pages.append(pageText);
+                }
+                assertFalse(extractor.hasNextPageText());
+                assertEquals(pages.toString(), extractor.getTextAsString());
+            }
+            extractor.setStartPage(3);
+            extractor.setEndPage(3);
+            extractor.extractText(java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue(extractor.getTextAsString().contains("Third page"));
+            assertFalse(extractor.getTextAsString().contains("First page"));
+        }
+    }
+
+    @Test
+    public void testPageCollectionSearchFindsAcrossPagesWithoutDuplicatingLocalMatches() throws IOException {
+        byte[] pdf;
+        try (Document document = new Document(); ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            document.getPages().add().getParagraphs().add(new TextFragment("end start end"));
+            document.getPages().add().getParagraphs().add(new TextFragment("start"));
+            document.save(output);
+            pdf = output.toByteArray();
+        }
+        try (Document document = new Document(new java.io.ByteArrayInputStream(pdf))) {
+            TextFragmentAbsorber absorber = new TextFragmentAbsorber("end\\s+start", new TextSearchOptions(true));
+            document.getPages().accept(absorber);
+            assertEquals(2, absorber.getTextFragments().size());
+            assertEquals("end start", absorber.getTextFragments().get(1).getText());
+            assertEquals("end\r\nstart", absorber.getTextFragments().get(2).getText());
+            assertEquals(1, absorber.getTextFragments().get(2).getPage().getNumber());
+            absorber.getTextFragments().get(2).setText("replacement");
+            ByteArrayOutputStream saved = new ByteArrayOutputStream();
+            document.save(saved);
+            try (Document reopened = new Document(new java.io.ByteArrayInputStream(saved.toByteArray()))) {
+                TextAbsorber text = new TextAbsorber();
+                reopened.getPages().accept(text);
+                assertTrue(text.getText().contains("replacement"));
+                assertFalse(text.getText().contains("end start end"));
+            }
+        }
+    }
+
+    @Test
     public void testPdfExtractorImageApi() throws IOException {
         // Just test the API contract works
         Document doc = new Document();

@@ -53,7 +53,8 @@ Field extends WidgetAnnotation implements Iterable<Field> {
      * {@code /T}, {@code /Ff}, {@code /V}, {@code /Opt}, …); the page-dependent
      * wiring (widget {@code /P} and insertion into the page {@code /Annots}) is
      * deferred until the field is attached via
-     * {@link Form#add(Field, Page, Rectangle)}. 
+     * {@link Form#add(Field, Page, Rectangle)}. Mirrors the iText-style
+     * "build detached, attach on add" model.
      * </p>
      *
      * @param dict     the PDF dictionary backing this field
@@ -112,7 +113,7 @@ Field extends WidgetAnnotation implements Iterable<Field> {
      */
     public org.aspose.pdf.annotations.AnnotationActionCollection getActions() {
         if (actions == null) {
-            actions = new org.aspose.pdf.annotations.AnnotationActionCollection();
+            actions = super.getActions();
         }
         return actions;
     }
@@ -274,11 +275,16 @@ Field extends WidgetAnnotation implements Iterable<Field> {
             name = getFullName();
         }
         String value = getValue();
+        org.aspose.pdf.forms.xfa.XfaForm xfa = owningXfa();
+        if (value == null && xfa != null && getFullName() != null) value = xfa.get(getFullName());
         java.util.List<FormJsonSupport.FieldEntry> one = new java.util.ArrayList<>();
         one.add(new FormJsonSupport.FieldEntry(name == null ? "" : name,
                 getFieldFlags(), value == null ? "" : value));
         try {
-            jsonStream.write(FormJsonSupport.toJson(one, indented)
+            String json = xfa != null && getFullName() != null && getFullName().contains(".")
+                    ? FormJsonSupport.xfaFieldToJson(getFullName(), getFieldFlags(), value, indented)
+                    : FormJsonSupport.toJson(one, indented);
+            jsonStream.write(json
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8));
             jsonStream.flush();
         } catch (java.io.IOException e) {
@@ -331,20 +337,57 @@ Field extends WidgetAnnotation implements Iterable<Field> {
             return false;
         }
         for (Object item : arr) {
-            if (!(item instanceof java.util.Map)) {
-                continue;
-            }
-            java.util.Map<String, Object> obj = (java.util.Map<String, Object>) item;
-            Object name = obj.get("Name");
-            if (name != null && name.toString().equals(target)) {
+            java.util.Map<String, Object> obj = findJsonField(item, target, "");
+            if (obj != null) {
                 Object value = obj.get("Value");
                 if (value != null) {
-                    setValue(value.toString());
+                    String text = value.toString();
+                    setValue(text);
+                    // A hybrid XFA form stores the same value in its dataset;
+                    // update the existing bound node so it survives reload.
+                    try {
+                            org.aspose.pdf.forms.xfa.XfaForm xfa = owningXfa();
+                            String fieldPath = getFullName();
+                            String existing = xfa != null && fieldPath != null ? xfa.get(fieldPath) : null;
+                            if (existing != null && !existing.equals(text)) xfa.set(fieldPath, text);
+                    } catch (java.io.IOException e) {
+                        throw new java.io.UncheckedIOException("Failed to update XFA field data", e);
+                    }
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    private org.aspose.pdf.forms.xfa.XfaForm owningXfa() {
+        Page ownerPage = getPage();
+        Document owner = ownerPage != null ? ownerPage.getOwningDocument() : null;
+        if (owner == null) return null;
+        try {
+            org.aspose.pdf.forms.Form form = owner.getForm();
+            return form != null ? form.getXFA() : null;
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException("Failed to access field form", e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Map<String, Object> findJsonField(Object item, String target, String parent) {
+        if (!(item instanceof java.util.Map)) return null;
+        java.util.Map<String, Object> obj = (java.util.Map<String, Object>) item;
+        Object rawName = obj.get("Name");
+        String name = rawName == null ? "" : rawName.toString();
+        String full = parent.isEmpty() ? name : parent + "." + name;
+        if (obj.containsKey("Value") && (target.equals(name) || target.equals(full))) return obj;
+        Object children = obj.get("ChildFields");
+        if (children instanceof java.util.List) {
+            for (Object child : (java.util.List<?>) children) {
+                java.util.Map<String, Object> found = findJsonField(child, target, full);
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     /**

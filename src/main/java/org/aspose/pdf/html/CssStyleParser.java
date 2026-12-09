@@ -3,6 +3,9 @@ package org.aspose.pdf.html;
 import org.aspose.pdf.Color;
 
 import java.util.HashMap;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.logging.Logger;
 
@@ -57,13 +60,26 @@ public final class CssStyleParser {
      * @param styleStr the CSS style attribute value; may be {@code null} or empty
      */
     public static void applyInlineStyle(CssContext ctx, String styleStr) {
+        applyInlineStyleInternal(ctx, styleStr, null);
+    }
+
+    /** Applies declarations with relative font sizes resolved against the parent element.
+     * @param ctx the context to update
+     * @param styleStr the CSS declarations
+     * @param parentFontSize inherited font size in points, finite and nonnegative */
+    public static void applyInlineStyle(CssContext ctx, String styleStr, double parentFontSize) {
+        if (!Double.isFinite(parentFontSize) || parentFontSize < 0)
+            throw new IllegalArgumentException("parent font size must be finite and nonnegative");
+        applyInlineStyleInternal(ctx, styleStr, parentFontSize);
+    }
+
+    private static void applyInlineStyleInternal(CssContext ctx, String styleStr, Double parentFontSize) {
         if (styleStr == null || styleStr.isEmpty()) {
             return;
         }
         LOG.fine(() -> "Applying inline style: " + styleStr);
 
-        String[] declarations = styleStr.split(";");
-        for (String rawDecl : declarations) {
+        for (String rawDecl : splitDeclarations(styleStr)) {
             String decl = rawDecl.trim();
             if (decl.isEmpty()) {
                 continue;
@@ -73,19 +89,68 @@ public final class CssStyleParser {
                 LOG.fine(() -> "Skipping malformed declaration (no colon): " + decl);
                 continue;
             }
-            String property = decl.substring(0, colon).trim().toLowerCase();
+            String property = decl.substring(0, colon).trim().toLowerCase(Locale.ROOT);
             String value = decl.substring(colon + 1).trim();
-            applyProperty(ctx, property, value);
+            applyProperty(ctx, property, value, parentFontSize == null ? ctx.getFontSize() : parentFontSize);
         }
+    }
+
+    /* CSS Syntax component values can contain nested blocks and strings. A
+       semicolon terminates a declaration only at the top level. Comments are
+       token boundaries, not parts of the property name or value. */
+    static List<String> splitDeclarations(String input) {
+        List<String> result = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        StringBuilder closers = new StringBuilder();
+        char quote = 0;
+        boolean invalid = false;
+        for (int i = 0; i < input.length(); i++) {
+            char c = input.charAt(i);
+            if (quote != 0) {
+                current.append(c);
+                if (c == '\\' && i + 1 < input.length()) current.append(input.charAt(++i));
+                else if (c == quote) quote = 0;
+                else if (c == '\n' || c == '\r' || c == '\f') { quote = 0; invalid = true; }
+            } else if (c == '/' && i + 1 < input.length() && input.charAt(i + 1) == '*') {
+                int end = input.indexOf("*/", i + 2);
+                current.append(' ');
+                if (end < 0) break;
+                i = end + 1;
+            } else if (c == '\\' && i + 1 < input.length()) {
+                current.append(c).append(input.charAt(++i));
+            } else if (c == '\'' || c == '"') {
+                quote = c;
+                current.append(c);
+            } else if (c == '(' || c == '[' || c == '{') {
+                closers.append(c == '(' ? ')' : c == '[' ? ']' : '}');
+                current.append(c);
+            } else if (c == ')' || c == ']' || c == '}') {
+                if (closers.length() == 0 || closers.charAt(closers.length() - 1) != c) invalid = true;
+                else closers.setLength(closers.length() - 1);
+                current.append(c);
+            } else if (c == ';' && closers.length() == 0) {
+                if (!invalid) result.add(current.toString());
+                current.setLength(0);
+                invalid = false;
+            } else {
+                current.append(c);
+            }
+        }
+        if (!invalid && quote == 0 && closers.length() == 0) result.add(current.toString());
+        return result;
     }
 
     /**
      * Applies a single CSS property/value pair to the context.
      */
-    private static void applyProperty(CssContext ctx, String property, String value) {
+    private static void applyProperty(CssContext ctx, String property, String value, double parentFontSize) {
         switch (property) {
             case "font-size":
-                ctx.setFontSize(parseDimension(value, ctx.getFontSize()));
+                Double fontSize = parseFontSize(value, parentFontSize);
+                if (fontSize != null) ctx.setFontSize(fontSize);
+                break;
+            case "font":
+                parseFontShorthand(ctx, value, parentFontSize);
                 break;
             case "font-family":
                 ctx.setFontFamily(parseFont(value));
@@ -97,7 +162,8 @@ public final class CssStyleParser {
                 ctx.setItalic("italic".equalsIgnoreCase(value) || "oblique".equalsIgnoreCase(value));
                 break;
             case "color":
-                Color fg = parseColor(value);
+                // CSS Cascade: initial resets an inherited color to its initial black.
+                Color fg = "initial".equalsIgnoreCase(value) ? Color.BLACK : parseColor(value);
                 if (fg != null) {
                     ctx.setColor(fg);
                 }
@@ -172,6 +238,55 @@ public final class CssStyleParser {
                 LOG.fine(() -> "Ignoring unsupported CSS property: " + property);
                 break;
         }
+    }
+
+    /** Resolves CSS absolute font-size keywords relative to a 16px medium font. */
+    private static Double parseFontSize(String value, double parentSize) {
+        if (value == null) return null;
+        String v = value.trim().toLowerCase(java.util.Locale.ROOT);
+        switch (v) {
+            case "xx-small": return 9 * .75;
+            case "x-small": return 10 * .75;
+            case "small": return 13 * .75;
+            case "medium": return 16 * .75;
+            case "large": return 18 * .75;
+            case "x-large": return 24 * .75;
+            case "xx-large": return 32 * .75;
+            case "xxx-large": return 48 * .75;
+            case "smaller": return parentSize / 1.2;
+            case "larger": return parentSize * 1.2;
+            default:
+                if (!v.matches("[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:px|pt|em|%|cm|mm|in)?")) return null;
+                // Existing callers of parseDimension use its historical pixel
+                // convention; CSS font sizes use the 96px-per-inch definition.
+                if (v.endsWith("px")) return parseDimension(v, parentSize) * .75;
+                return parseDimension(v, parentSize);
+        }
+    }
+
+    /** Parses the font shorthand's style, weight, size, optional leading and family. */
+    private static void parseFontShorthand(CssContext ctx, String value, double parentFontSize) {
+        if (value == null) return;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                "(?i)(?:^|\\s)(xx-small|x-small|small|medium|large|x-large|xx-large|xxx-large|smaller|larger|"
+                + "(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:px|pt|em|%|cm|mm|in))"
+                + "(?:\\s*/\\s*([^\\s]+))?\\s+(.+)$").matcher(value.trim());
+        if (!m.find()) return;
+        Double size = parseFontSize(m.group(1), parentFontSize);
+        if (size == null || size <= 0) return;
+        String prefix = value.substring(0, m.start()).trim().toLowerCase(java.util.Locale.ROOT);
+        ctx.setBold(java.util.regex.Pattern.compile("(?:^|\\s)(?:bold|bolder|[6-9]00)(?:\\s|$)").matcher(prefix).find());
+        ctx.setItalic(java.util.regex.Pattern.compile("(?:^|\\s)(?:italic|oblique)(?:\\s|$)").matcher(prefix).find());
+        ctx.setFontSize(size);
+        if (m.group(2) != null && !"normal".equalsIgnoreCase(m.group(2))) {
+            String leading = m.group(2).trim();
+            try {
+                double height = leading.matches("(?:\\d+(?:\\.\\d*)?|\\.\\d+)")
+                        ? Double.parseDouble(leading) * size : parseDimension(leading, size);
+                if (height > 0) ctx.setLineHeight(height);
+            } catch (NumberFormatException ignored) { }
+        }
+        ctx.setFontFamily(parseFont(m.group(3)));
     }
 
     /** CSS border-style keywords. */
@@ -410,8 +525,23 @@ public final class CssStyleParser {
         if (value == null || value.isEmpty()) {
             return "Helvetica";
         }
-        // Take first font from comma-separated list
-        String first = value.split(",")[0].trim();
+        // A comma inside a quoted family name is part of that name, not a
+        // separator in the font-family list (CSS Fonts, font-family syntax).
+        char quote = 0;
+        int end = value.length();
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\\' && i + 1 < value.length()) { i++; continue; }
+            if (quote != 0) {
+                if (c == quote) quote = 0;
+            } else if (c == '\'' || c == '"') {
+                quote = c;
+            } else if (c == ',') {
+                end = i;
+                break;
+            }
+        }
+        String first = value.substring(0, end).trim();
         // Remove surrounding quotes
         if ((first.startsWith("\"") && first.endsWith("\""))
                 || (first.startsWith("'") && first.endsWith("'"))) {

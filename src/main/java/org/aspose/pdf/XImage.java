@@ -162,6 +162,47 @@ public class XImage {
     }
 
     /**
+     * Returns the image compression filter, if it is one of the public filter types.
+     * For filter chains the last decoding filter describes the image encoding.
+     * @return the filter type, or {@code null} for unfiltered or other encodings
+     */
+    public ImageFilterType getFilterType() {
+        String filter = getFilterName();
+        if (filter == null) return null;
+        switch (filter) {
+            case "DCTDecode": case "DCT": return ImageFilterType.Jpeg;
+            case "JPXDecode": return ImageFilterType.Jpeg2000;
+            case "FlateDecode": case "Fl": return ImageFilterType.Flate;
+            case "CCITTFaxDecode": case "CCF": return ImageFilterType.CCITTFax;
+            default: return null;
+        }
+    }
+
+    /**
+     * Returns a grayscale rendering of this image without modifying the PDF.
+     * Soft-mask transparency is preserved when present.
+     * @return the grayscale image
+     * @throws IOException if the image cannot be decoded
+     */
+    public BufferedImage getGrayscaled() throws IOException {
+        BufferedImage source = toBufferedImage();
+        BufferedImage masked = composeSMaskAlpha(source);
+        if (masked != null) source = masked;
+        BufferedImage result = new BufferedImage(source.getWidth(), source.getHeight(), BufferedImage.TYPE_INT_ARGB);
+        for (int y = 0; y < source.getHeight(); y++) {
+            for (int x = 0; x < source.getWidth(); x++) {
+                int argb = source.getRGB(x, y);
+                int r = (argb >>> 16) & 255;
+                int g = (argb >>> 8) & 255;
+                int b = argb & 255;
+                int gray = (int) Math.round(.299 * r + .587 * g + .114 * b);
+                result.setRGB(x, y, (argb & 0xFF000000) | (gray << 16) | (gray << 8) | gray);
+            }
+        }
+        return result;
+    }
+
+    /**
      * Saves the image to an output stream.
      * <p>
      * For DCTDecode (JPEG) images, writes raw JPEG data directly.
@@ -173,7 +214,7 @@ public class XImage {
      */
     public void save(OutputStream output) throws IOException {
         String filter = getFilterName();
-        if ("DCTDecode".equals(filter) && stream.get("SMask") == null) {
+        if ("DCTDecode".equals(filter) && stream.get("SMask") == null && stream.get("Mask") == null) {
             output.write(stream.getEncodedData());
         } else {
             BufferedImage img = toBufferedImage();
@@ -214,7 +255,11 @@ public class XImage {
                 int my = Math.min(maskImg.getHeight() - 1, (int) (y * sy));
                 for (int x = 0; x < w; x++) {
                     int mx = Math.min(maskImg.getWidth() - 1, (int) (x * sx));
-                    int alpha = maskImg.getRGB(mx, my) & 0xFF; // gray → alpha
+                    // The mask stores linear opacity samples; getRGB() applies
+                    // the gray color space transfer curve and changes alpha.
+                    int alpha = maskImg.getRaster().getNumBands() == 1
+                            ? maskImg.getRaster().getSample(mx, my, 0)
+                            : maskImg.getRGB(mx, my) & 0xFF;
                     out.setRGB(x, y, (alpha << 24) | (img.getRGB(x, y) & 0xFFFFFF));
                 }
             }
@@ -274,8 +319,14 @@ public class XImage {
         } else if (cs instanceof LabColorSpace) {
             image = createLabImage(data, w, h, bpc, (LabColorSpace) cs);
         } else if (cs instanceof SeparationColorSpace) {
-            image = createSeparationImage(maybeInvertAdobeInkJpeg(data), w, h, bpc,
-                    (SeparationColorSpace) cs);
+            SeparationColorSpace separation = (SeparationColorSpace) cs;
+            // A Black separation can contain ordinary one-component JPEG samples
+            // even with an Adobe marker. Its samples already represent tint:
+            // preserve them for the PDF tint transform (§8.6.6.4). Keep the
+            // established Adobe ink-plate handling for named spot colors.
+            byte[] tintData = "Black".equals(separation.getColorantName())
+                    ? data : maybeInvertAdobeInkJpeg(data);
+            image = createSeparationImage(tintData, w, h, bpc, separation);
         } else if (cs instanceof DeviceNColorSpace) {
             image = createDeviceNImage(maybeInvertAdobeInkJpeg(data), w, h, bpc,
                     (DeviceNColorSpace) cs);
@@ -294,7 +345,46 @@ public class XImage {
                 && stream.get("ColorSpace") != null && isUntaggedRgb(cs)) {
             org.aspose.pdf.engine.colorspace.RgbPrintShift.shiftImage(image);
         }
+        image = applyColorKeyMask(image, data, bpc, nc);
         return applyStencilMaskIfPresent(applySoftMaskIfPresent(image));
+    }
+
+    /** Applies an explicit colour-key mask to the original image samples (§8.9.6.4). */
+    private BufferedImage applyColorKeyMask(BufferedImage image, byte[] data, int bpc, int components)
+            throws IOException {
+        PdfBase maskObject = resolveRef(stream.get("Mask"));
+        // A soft mask takes precedence over an explicit mask (§11.6.5.3).
+        if (!(maskObject instanceof PdfArray) || stream.get("SMask") != null
+                || components <= 0 || (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16)) {
+            return image;
+        }
+        PdfArray mask = (PdfArray) maskObject;
+        if (mask.size() < 2 * components) return image;
+        int width = image.getWidth();
+        int height = image.getHeight();
+        long rowBytes = ((long) width * components * bpc + 7) / 8;
+        if (rowBytes * height > data.length) return image;
+        BufferedImage result = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                boolean transparent = true;
+                for (int component = 0; component < components; component++) {
+                    long bit = y * rowBytes * 8 + ((long) x * components + component) * bpc;
+                    int sample = 0;
+                    for (int k = 0; k < bpc; k++, bit++) {
+                        sample = (sample << 1) | ((data[(int) (bit / 8)] >>> (7 - (int) (bit % 8))) & 1);
+                    }
+                    if (sample < mask.getInt(2 * component, 0)
+                            || sample > mask.getInt(2 * component + 1, 0)) {
+                        transparent = false;
+                        break;
+                    }
+                }
+                int argb = image.getRGB(x, y);
+                result.setRGB(x, y, transparent ? argb & 0x00ffffff : argb);
+            }
+        }
+        return result;
     }
 
     /**
@@ -957,11 +1047,23 @@ public class XImage {
 
     private String getFilterName() {
         PdfBase filter = stream.get("Filter");
+        try {
+            filter = resolveRef(filter);
+        } catch (IOException e) {
+            LOG.fine(() -> "Could not resolve image filter: " + e.getMessage());
+            return null;
+        }
         if (filter instanceof PdfName) return ((PdfName) filter).getName();
         if (filter instanceof PdfArray) {
             PdfArray arr = (PdfArray) filter;
             if (arr.size() > 0) {
                 PdfBase last = arr.get(arr.size() - 1);
+                try {
+                    last = resolveRef(last);
+                } catch (IOException e) {
+                    LOG.fine(() -> "Could not resolve image filter: " + e.getMessage());
+                    return null;
+                }
                 if (last instanceof PdfName) return ((PdfName) last).getName();
             }
         }

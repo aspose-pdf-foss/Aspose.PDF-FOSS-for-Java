@@ -180,6 +180,34 @@ public class PdfContentEditor implements AutoCloseable {
     }
 
     /**
+     * Replaces text throughout the document using the specified font size.
+     *
+     * @param searchText text to find
+     * @param replaceText replacement text
+     * @param fontSize replacement font size in points, which must be positive
+     * @return {@code true} if at least one occurrence was replaced
+     */
+    public boolean replaceText(String searchText, String replaceText, int fontSize) {
+        if (fontSize <= 0) throw new IllegalArgumentException("fontSize must be positive");
+        if (document == null) return false;
+        try {
+            TextFragmentAbsorber absorber = createAbsorber(searchText);
+            for (Page page : document.getPages()) page.accept(absorber);
+            TextFragmentCollection fragments = absorber.getTextFragments();
+            int limit = replacementLimit(fragments);
+            for (int i = 1; i <= limit; i++) {
+                TextFragment fragment = fragments.get(i);
+                fragment.getTextState().setFontSize(fontSize);
+                fragment.setText(replaceText);
+            }
+            return limit > 0;
+        } catch (Exception e) {
+            LOG.log(Level.WARNING, "Failed to replace text with font size", e);
+            return false;
+        }
+    }
+
+    /**
      * Replaces all occurrences of the specified text on a specific page.
      *
      * @param searchText  the text to find
@@ -347,6 +375,290 @@ public class PdfContentEditor implements AutoCloseable {
         }
     }
 
+    /** Creates a line annotation with endpoints and border settings.
+     * @param rect annotation rectangle
+     * @param contents annotation text
+     * @param x1 first endpoint x coordinate
+     * @param y1 first endpoint y coordinate
+     * @param x2 second endpoint x coordinate
+     * @param y2 second endpoint y coordinate
+     * @param pageNumber 1-based page number
+     * @param borderWidth border width in points
+     * @param color line color
+     * @param borderStyle PDF border style name
+     * @param dashArray dash pattern, or null
+     * @param lineEndings endpoint style names, or null
+     * @return true on success */
+    public boolean createLine(Rectangle rect, String contents, double x1, double y1, double x2, double y2,
+                              int pageNumber, int borderWidth, org.aspose.pdf.Color color, String borderStyle,
+                              int[] dashArray, String[] lineEndings) {
+        if (document == null || rect == null || pageNumber < 1 || borderWidth < 0) return false;
+        try {
+            if (pageNumber > document.getPages().getCount()) return false;
+            Page page = document.getPages().get(pageNumber);
+            org.aspose.pdf.annotations.LineAnnotation line = new org.aspose.pdf.annotations.LineAnnotation(page, rect, x1, y1, x2, y2);
+            if (contents != null) line.setContents(contents);
+            if (color != null) line.setColor(color);
+            org.aspose.pdf.annotations.Border border = new org.aspose.pdf.annotations.Border(line);
+            border.setWidth(borderWidth);
+            if ("D".equals(borderStyle)) {
+                border.setStyle(org.aspose.pdf.annotations.BorderStyle.Dashed);
+                if (dashArray != null) border.setDash(dashArray);
+            } else if ("B".equals(borderStyle)) border.setStyle(org.aspose.pdf.annotations.BorderStyle.Beveled);
+            else if ("I".equals(borderStyle)) border.setStyle(org.aspose.pdf.annotations.BorderStyle.Inset);
+            else if ("U".equals(borderStyle)) border.setStyle(org.aspose.pdf.annotations.BorderStyle.Underline);
+            if (lineEndings != null) {
+                if (lineEndings.length > 0) line.setStartingStyle(parseLineEnding(lineEndings[0]));
+                if (lineEndings.length > 1) line.setEndingStyle(parseLineEnding(lineEndings[1]));
+            }
+            page.getAnnotations().add(line);
+            return true;
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "Failed to create line annotation", e);
+            return false;
+        }
+    }
+
+    /**
+     * Creates a curve annotation from alternating x/y vertices.
+     *
+     * @param lineInfo line appearance and vertices
+     * @param pageNumber one-based page number
+     * @param annotRect annotation bounds
+     * @param contents descriptive annotation text
+     * @return true if the annotation was created
+     */
+    public boolean drawCurve(LineInfo lineInfo, int pageNumber, Rectangle annotRect, String contents) {
+        if (document == null || lineInfo == null || annotRect == null || pageNumber < 1) return false;
+        float[] coords = lineInfo.getVerticeCoordinate();
+        if (coords == null || coords.length < 4 || (coords.length & 1) != 0) return false;
+        for (float value : coords) if (!Float.isFinite(value)) return false;
+        try {
+            if (pageNumber > document.getPages().getCount()) return false;
+            Page page = document.getPages().get(pageNumber);
+            org.aspose.pdf.annotations.PolylineAnnotation annotation =
+                    new org.aspose.pdf.annotations.PolylineAnnotation(page, annotRect);
+            org.aspose.pdf.engine.pdfobjects.PdfArray vertices = new org.aspose.pdf.engine.pdfobjects.PdfArray();
+            for (float value : coords) vertices.add(new org.aspose.pdf.engine.pdfobjects.PdfFloat(value));
+            annotation.getPdfDictionary().set(org.aspose.pdf.engine.pdfobjects.PdfName.of("Vertices"), vertices);
+            annotation.setContents(contents);
+            java.awt.Color color = lineInfo.getLineColor();
+            annotation.setColor(org.aspose.pdf.Color.fromArgb(color.getRed(), color.getGreen(), color.getBlue()));
+            org.aspose.pdf.annotations.Border border = new org.aspose.pdf.annotations.Border(annotation);
+            border.setWidth(lineInfo.getLineWidth());
+            org.aspose.pdf.annotations.BorderStyle[] styles = {
+                    org.aspose.pdf.annotations.BorderStyle.Solid, org.aspose.pdf.annotations.BorderStyle.Dashed,
+                    org.aspose.pdf.annotations.BorderStyle.Beveled, org.aspose.pdf.annotations.BorderStyle.Inset,
+                    org.aspose.pdf.annotations.BorderStyle.Underline};
+            border.setStyle(styles[lineInfo.getBorderStyle()]);
+            if (lineInfo.getLineDashPattern() != null) border.setDash(lineInfo.getLineDashPattern());
+            org.aspose.pdf.engine.pdfobjects.PdfDictionary bs = new org.aspose.pdf.engine.pdfobjects.PdfDictionary();
+            bs.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("W"),
+                    org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(lineInfo.getLineWidth()));
+            String[] styleNames = {"S", "D", "B", "I", "U"};
+            bs.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("S"),
+                    org.aspose.pdf.engine.pdfobjects.PdfName.of(styleNames[lineInfo.getBorderStyle()]));
+            if (lineInfo.getLineDashPattern() != null) {
+                org.aspose.pdf.engine.pdfobjects.PdfArray dash = new org.aspose.pdf.engine.pdfobjects.PdfArray();
+                for (int value : lineInfo.getLineDashPattern()) dash.add(org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(value));
+                bs.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("D"), dash);
+            }
+            annotation.getPdfDictionary().set(org.aspose.pdf.engine.pdfobjects.PdfName.of("BS"), bs);
+            if (annotRect.getWidth() > 0 && annotRect.getHeight() > 0) {
+                // ISO 32000-1 12.5.5: the appearance is a Form XObject in
+                // annotation-local coordinates; viewers can paint it directly.
+                StringBuilder content = new StringBuilder();
+                content.append(String.format(java.util.Locale.ROOT, "q %.6f %.6f %.6f RG %d w ",
+                        color.getRed() / 255.0, color.getGreen() / 255.0, color.getBlue() / 255.0,
+                        lineInfo.getLineWidth()));
+                int[] pattern = lineInfo.getLineDashPattern();
+                if (lineInfo.getBorderStyle() == 1) {
+                    content.append('[');
+                    if (pattern == null || pattern.length == 0) content.append("3 ");
+                    else for (int dash : pattern) content.append(Math.max(0, dash)).append(' ');
+                    content.append("] 0 d ");
+                }
+                for (int i = 0; i < coords.length; i += 2) {
+                    content.append(String.format(java.util.Locale.ROOT, "%.6f %.6f %s ",
+                            coords[i] - annotRect.getLLX(), coords[i + 1] - annotRect.getLLY(), i == 0 ? "m" : "l"));
+                }
+                content.append("S Q\n");
+                org.aspose.pdf.engine.pdfobjects.PdfStream appearance = new org.aspose.pdf.engine.pdfobjects.PdfStream();
+                appearance.setDecodedData(content.toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                appearance.set(org.aspose.pdf.engine.pdfobjects.PdfName.TYPE, org.aspose.pdf.engine.pdfobjects.PdfName.of("XObject"));
+                appearance.set(org.aspose.pdf.engine.pdfobjects.PdfName.SUBTYPE, org.aspose.pdf.engine.pdfobjects.PdfName.of("Form"));
+                org.aspose.pdf.engine.pdfobjects.PdfArray bbox = new org.aspose.pdf.engine.pdfobjects.PdfArray();
+                bbox.add(new org.aspose.pdf.engine.pdfobjects.PdfFloat(0));
+                bbox.add(new org.aspose.pdf.engine.pdfobjects.PdfFloat(0));
+                bbox.add(new org.aspose.pdf.engine.pdfobjects.PdfFloat(annotRect.getWidth()));
+                bbox.add(new org.aspose.pdf.engine.pdfobjects.PdfFloat(annotRect.getHeight()));
+                appearance.set(org.aspose.pdf.engine.pdfobjects.PdfName.BBOX, bbox);
+                org.aspose.pdf.engine.pdfobjects.PdfDictionary ap = new org.aspose.pdf.engine.pdfobjects.PdfDictionary();
+                ap.set(org.aspose.pdf.engine.pdfobjects.PdfName.of("N"), document.registerImportedObject(appearance));
+                annotation.getPdfDictionary().set(org.aspose.pdf.engine.pdfobjects.PdfName.of("AP"), ap);
+            }
+            if (!lineInfo.getVisibility()) annotation.setFlags(org.aspose.pdf.annotations.AnnotationFlags.Hidden);
+            page.getAnnotations().add(annotation);
+            return true;
+        } catch (IOException | IllegalArgumentException e) {
+            LOG.log(Level.WARNING, "Failed to create curve annotation", e);
+            return false;
+        }
+    }
+
+    /**
+     * Creates a curve annotation from an AWT rectangle.
+     * @param lineInfo line appearance and vertices
+     * @param pageNumber one-based page number
+     * @param annotRect annotation rectangle in PDF coordinates
+     * @param contents descriptive annotation text
+     * @return true if the annotation was created
+     */
+    public boolean drawCurve(LineInfo lineInfo, int pageNumber, java.awt.Rectangle annotRect, String contents) {
+        if (annotRect == null) return false;
+        return drawCurve(lineInfo, pageNumber, new Rectangle(annotRect.getMinX(), annotRect.getMinY(),
+                annotRect.getMaxX(), annotRect.getMaxY()), contents);
+    }
+
+    /**
+     * Adds an embedded-file annotation to a page.
+     *
+     * @param rect annotation rectangle in PDF coordinates
+     * @param contents annotation text
+     * @param filePath path of the file to embed
+     * @param pageNumber one-based page number
+     * @param icon standard file-attachment icon name, or null for the default
+     * @return true when the attachment was added
+     */
+    public boolean createFileAttachment(Rectangle rect, String contents, String filePath,
+                                        int pageNumber, String icon) {
+        if (document == null || rect == null || filePath == null || pageNumber < 1) return false;
+        try {
+            java.nio.file.Path path = java.nio.file.Paths.get(filePath);
+            if (!java.nio.file.Files.isRegularFile(path) || pageNumber > document.getPages().getCount()) return false;
+            Page page = document.getPages().get(pageNumber);
+            // ISO 32000-1 12.5.6.15: /FS is a file specification containing
+            // the embedded file stream; the icon belongs to the annotation.
+            org.aspose.pdf.FileSpecification file = new org.aspose.pdf.FileSpecification(filePath);
+            org.aspose.pdf.annotations.FileAttachmentAnnotation annotation =
+                    new org.aspose.pdf.annotations.FileAttachmentAnnotation(page, rect);
+            annotation.setContents(contents);
+            annotation.setIcon(icon);
+            annotation.getPdfDictionary().set(org.aspose.pdf.engine.pdfobjects.PdfName.of("FS"),
+                    document.registerImportedObject(file.getPdfDictionary()));
+            page.getAnnotations().add(annotation);
+            return true;
+        } catch (IOException | java.nio.file.InvalidPathException e) {
+            LOG.log(Level.WARNING, "Failed to create file attachment", e);
+            return false;
+        }
+    }
+
+    /**
+     * Removes embedded files and file-attachment annotations from the bound document.
+     *
+     * @return true when a document was bound and its attachments were removed
+     */
+    public boolean deleteAttachments() {
+        if (document == null) return false;
+        try {
+            for (Page page : document.getPages()) {
+                org.aspose.pdf.annotations.AnnotationCollection annotations = page.getAnnotations();
+                for (int i = annotations.size(); i >= 1; i--) {
+                    if (annotations.get(i) instanceof org.aspose.pdf.annotations.FileAttachmentAnnotation) {
+                        annotations.delete(i);
+                    }
+                }
+            }
+            document.getEmbeddedFiles().delete();
+            return true;
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "Failed to delete attachments", e);
+            return false;
+        }
+    }
+
+    private static org.aspose.pdf.annotations.LineEnding parseLineEnding(String value) {
+        try { return org.aspose.pdf.annotations.LineEnding.valueOf(value); }
+        catch (IllegalArgumentException | NullPointerException e) { return org.aspose.pdf.annotations.LineEnding.None; }
+    }
+
+    /** Creates a web link annotation.
+     * @param rect link rectangle
+     * @param url URI to open
+     * @param pageNumber 1-based page number
+     * @return true if the annotation was added */
+    public boolean createWebLink(org.aspose.pdf.Rectangle rect, String url, int pageNumber) {
+        return createWebLink(rect, url, pageNumber, null);
+    }
+
+    /** Creates a web link annotation with an optional border color.
+     * @param rect link rectangle
+     * @param url URI to open
+     * @param pageNumber 1-based page number
+     * @param color annotation color, or null for the default
+     * @return true if the annotation was added */
+    public boolean createWebLink(org.aspose.pdf.Rectangle rect, String url, int pageNumber, org.aspose.pdf.Color color) {
+        if (document == null || rect == null || url == null || pageNumber < 1) return false;
+        try {
+            if (pageNumber > document.getPages().getCount()) return false;
+            org.aspose.pdf.Page page = document.getPages().get(pageNumber);
+            org.aspose.pdf.annotations.LinkAnnotation link = new org.aspose.pdf.annotations.LinkAnnotation(page, rect);
+            link.setAction(new org.aspose.pdf.GoToURIAction(url));
+            if (color != null) link.setColor(color);
+            page.getAnnotations().add(link);
+            return true;
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "Failed to create web link", e);
+            return false;
+        }
+    }
+
+    /** Creates a link to another page of the bound document.
+     * @param rect link rectangle
+     * @param destinationPage 1-based destination page
+     * @param sourcePage 1-based source page
+     * @return true if the annotation was added */
+    public boolean createLocalLink(Rectangle rect, int destinationPage, int sourcePage) {
+        return createLocalLink(rect, destinationPage, sourcePage, null);
+    }
+
+    /** Creates a colored link to another page of the bound document.
+     * @param rect link rectangle
+     * @param destinationPage 1-based destination page
+     * @param sourcePage 1-based source page
+     * @param color annotation color, or null
+     * @return true if the annotation was added */
+    public boolean createLocalLink(Rectangle rect, int destinationPage, int sourcePage, org.aspose.pdf.Color color) {
+        if (document == null || rect == null || sourcePage < 1 || destinationPage < 1) return false;
+        try {
+            PageCollection pages = document.getPages();
+            if (sourcePage > pages.getCount() || destinationPage > pages.getCount()) return false;
+            org.aspose.pdf.annotations.LinkAnnotation link = new org.aspose.pdf.annotations.LinkAnnotation(pages.get(sourcePage), rect);
+            link.setAction(new org.aspose.pdf.GoToAction(pages.get(destinationPage)));
+            if (color != null) link.setColor(color);
+            pages.get(sourcePage).getAnnotations().add(link);
+            return true;
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "Failed to create local link", e);
+            return false;
+        }
+    }
+
+    /** Extracts link annotations from every page of the bound document.
+     * @return links in page order
+     * @throws IOException if document pages cannot be read */
+    public java.util.List<org.aspose.pdf.annotations.LinkAnnotation> extractLink() throws IOException {
+        if (document == null) throw new IllegalStateException("No PDF document bound");
+        java.util.List<org.aspose.pdf.annotations.LinkAnnotation> links = new java.util.ArrayList<>();
+        for (Page page : document.getPages()) {
+            for (org.aspose.pdf.annotations.Annotation annotation : page.getAnnotations())
+                if (annotation instanceof org.aspose.pdf.annotations.LinkAnnotation)
+                    links.add((org.aspose.pdf.annotations.LinkAnnotation) annotation);
+        }
+        return links;
+    }
+
     /**
      * Closes the editor and releases the bound document.
      */
@@ -378,9 +690,13 @@ public class PdfContentEditor implements AutoCloseable {
     }
 
     private TextFragmentAbsorber createAbsorber(String searchText) {
+        TextFragmentAbsorber absorber;
         if (replaceTextStrategy.isRegularExpressionUsed()) {
-            return new TextFragmentAbsorber(searchText, new TextSearchOptions(true));
+            absorber = new TextFragmentAbsorber(searchText, new TextSearchOptions(true));
+        } else {
+            absorber = new TextFragmentAbsorber(searchText);
         }
-        return new TextFragmentAbsorber(searchText);
+        if (textReplaceOptions != null) absorber.setTextReplaceOptions(textReplaceOptions);
+        return absorber;
     }
 }

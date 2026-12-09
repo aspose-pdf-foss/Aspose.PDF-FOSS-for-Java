@@ -46,35 +46,30 @@ public final class TextLayoutHelper {
         }
         int[] widths = getWidthsForFont(fontName);
         double totalWidth = 0;
-        for (int i = 0; i < text.length(); i++) {
-            char ch = text.charAt(i);
-            int code = charToWinAnsi(ch);
-            if (code >= 0 && code < 256) {
-                totalWidth += widths[code] / 1000.0 * fontSize;
-            } else if (isFullWidth(ch)) {
-                // CJK ideographs/kana/fullwidth forms advance one em — they
-                // render through an embedded Identity-H font; measuring them
-                // as zero glued whole Chinese lines into one unwrappable
-                // "word" and overlapped columns.
-                totalWidth += fontSize;
-            } else {
-                // Other non-WinAnsi scripts (Cyrillic, Greek, …): a rough
-                // proportional average keeps wrapping sane.
-                totalWidth += 0.55 * fontSize;
-            }
+        for (int i = 0; i < text.length();) {
+            int cp = text.codePointAt(i);
+            totalWidth += codePointWidth(cp, widths, fontSize);
+            i += Character.charCount(cp);
         }
         return totalWidth;
     }
 
+    private static double codePointWidth(int cp, int[] widths, double fontSize) {
+        int code = cp <= 0xffff ? charToWinAnsi((char) cp) : -1;
+        if (code >= 0 && code < 256) return widths[code] / 1000.0 * fontSize;
+        return (isFullWidth(cp) ? 1.0 : 0.55) * fontSize;
+    }
+
     /** True for codepoints that typeset at a full em advance (CJK ideographs,
      *  kana, Hangul, fullwidth/vertical forms, CJK punctuation). */
-    private static boolean isFullWidth(char ch) {
+    private static boolean isFullWidth(int ch) {
         return (ch >= 0x1100 && ch <= 0x115F)     // Hangul Jamo
                 || (ch >= 0x2E80 && ch <= 0xA4CF)  // CJK radicals … Yi
                 || (ch >= 0xAC00 && ch <= 0xD7A3)  // Hangul syllables
                 || (ch >= 0xF900 && ch <= 0xFAFF)  // CJK compat ideographs
                 || (ch >= 0xFE30 && ch <= 0xFE4F)  // CJK compat forms
-                || (ch >= 0xFF00 && ch <= 0xFF60); // fullwidth forms
+                || (ch >= 0xFF00 && ch <= 0xFF60)
+                || (ch >= 0x20000 && ch <= 0x3FFFF); // fullwidth forms
     }
 
     /**
@@ -101,7 +96,11 @@ public final class TextLayoutHelper {
 
         List<String> result = new ArrayList<>();
 
-        // Split on explicit newlines first
+        // Keep pagination and painting in agreement for CRLF and bare CR.
+        // A trailing CR after a wrapped word otherwise becomes its own line.
+        if (text.indexOf('\r') >= 0) {
+            text = text.replace("\r\n", "\n").replace('\r', '\n');
+        }
         String[] paragraphs = text.split("\n", -1);
         for (String paragraph : paragraphs) {
             if (paragraph.isEmpty()) {
@@ -198,21 +197,17 @@ public final class TextLayoutHelper {
         StringBuilder currentPart = new StringBuilder();
         double currentWidth = 0;
 
-        for (int i = 0; i < word.length(); i++) {
-            char ch = word.charAt(i);
-            int code = charToWinAnsi(ch);
-            double charWidth = 0;
-            if (code >= 0 && code < 256) {
-                charWidth = widths[code] / 1000.0 * fontSize;
-            }
-
+        for (int i = 0; i < word.length();) {
+            int cp = word.codePointAt(i);
+            double charWidth = codePointWidth(cp, widths, fontSize);
             if (currentWidth + charWidth > maxWidth && currentPart.length() > 0) {
                 result.add(currentPart.toString());
                 currentPart.setLength(0);
                 currentWidth = 0;
             }
-            currentPart.append(ch);
+            currentPart.appendCodePoint(cp);
             currentWidth += charWidth;
+            i += Character.charCount(cp);
         }
 
         if (currentPart.length() > 0) {

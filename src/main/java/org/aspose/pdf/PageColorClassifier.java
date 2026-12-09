@@ -55,10 +55,13 @@ final class PageColorClassifier {
         boolean sawGray = false;
         boolean sawNonBwGray = false;
         try {
+            PdfDictionary resources = page.getResources() == null ? null : page.getResources().getPdfDictionary();
+            java.util.Set<PdfStream> activeForms =
+                    java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
             OperatorCollection ops = page.getContents();
             for (int i = 0; i < ops.size(); i++) {
                 Operator op = ops.getAt(i);
-                Signal signal = inspect(op, page);
+                Signal signal = inspect(op, resources, activeForms);
                 switch (signal) {
                     case CHROMATIC:
                         sawChromatic = true;
@@ -102,7 +105,7 @@ final class PageColorClassifier {
         NONE,
     }
 
-    private static Signal inspect(Operator op, Page page) {
+    private static Signal inspect(Operator op, PdfDictionary resources, java.util.Set<PdfStream> activeForms) {
         if (op instanceof SetRGBColor) {
             return classifyRgb(((SetRGBColor) op).getR(),
                     ((SetRGBColor) op).getG(),
@@ -154,8 +157,27 @@ final class PageColorClassifier {
             }
             return Signal.NONE;
         }
+        // The parser preserves scn/SCN as generic operators; numeric operands
+        // still describe color components (ISO 32000-1, 8.6.8).
+        if ("scn".equals(op.getName()) || "SCN".equals(op.getName())) {
+            java.util.List<PdfBase> operands = op.getOperands();
+            double[] values = new double[operands.size()];
+            for (int i = 0; i < operands.size(); i++) {
+                PdfBase value = operands.get(i);
+                if (value instanceof org.aspose.pdf.engine.pdfobjects.PdfFloat) {
+                    values[i] = ((org.aspose.pdf.engine.pdfobjects.PdfFloat) value).doubleValue();
+                } else if (value instanceof org.aspose.pdf.engine.pdfobjects.PdfInteger) {
+                    values[i] = ((org.aspose.pdf.engine.pdfobjects.PdfInteger) value).longValue();
+                } else {
+                    return Signal.NONE; // Pattern operands need their own color space.
+                }
+            }
+            if (values.length == 1) return classifyGray(values[0]);
+            if (values.length == 3) return classifyRgb(values[0], values[1], values[2]);
+            if (values.length == 4) return classifyCmyk(values[0], values[1], values[2], values[3]);
+        }
         if (op instanceof Do) {
-            return inspectImage(((Do) op).getXObjectName(), page);
+            return inspectImage(((Do) op).getXObjectName(), resources, activeForms);
         }
         return Signal.NONE;
     }
@@ -203,19 +225,18 @@ final class PageColorClassifier {
         }
     }
 
-    private static Signal inspectImage(String xobjectName, Page page) {
+    private static Signal inspectImage(String xobjectName, PdfDictionary resources,
+                                       java.util.Set<PdfStream> activeForms) {
         if (xobjectName == null) {
             return Signal.NONE;
         }
         try {
-            Resources res = page.getResources();
-            if (res == null) {
+            if (resources == null) return Signal.NONE;
+            PdfBase xobjectsRaw = resolveRef(resources.get(PdfName.of("XObject")));
+            if (!(xobjectsRaw instanceof PdfDictionary)) {
                 return Signal.NONE;
             }
-            PdfDictionary xobjects = res.getXObjects();
-            if (xobjects == null) {
-                return Signal.NONE;
-            }
+            PdfDictionary xobjects = (PdfDictionary) xobjectsRaw;
             PdfBase entry = xobjects.get(xobjectName);
             entry = resolveRef(entry);
             if (!(entry instanceof PdfStream)) {
@@ -232,7 +253,7 @@ final class PageColorClassifier {
                 // the worst-case colour seen inside. A form's own /Resources
                 // shadows the page's, so look up XObject references against
                 // its own dictionary when present.
-                return inspectFormXObject(xobject, page);
+                return inspectFormXObject(xobject, resources, activeForms);
             }
             return Signal.NONE;
         } catch (Exception e) {
@@ -241,14 +262,19 @@ final class PageColorClassifier {
         }
     }
 
-    private static Signal inspectFormXObject(PdfStream form, Page hostPage) {
+    private static Signal inspectFormXObject(PdfStream form, PdfDictionary parentResources,
+                                             java.util.Set<PdfStream> activeForms) {
+        if (!activeForms.add(form)) return Signal.NONE;
         try {
+            PdfBase formResources = resolveRef(form.get(PdfName.of("Resources")));
+            PdfDictionary resources = formResources instanceof PdfDictionary
+                    ? (PdfDictionary) formResources : parentResources;
             OperatorCollection ops = org.aspose.pdf.engine.parser.ContentStreamParser
                     .parseToCollection(form);
             Signal worst = Signal.NONE;
             for (int i = 0; i < ops.size(); i++) {
                 Operator op = ops.getAt(i);
-                Signal s = inspect(op, hostPage);
+                Signal s = inspect(op, resources, activeForms);
                 if (s == Signal.CHROMATIC) {
                     return Signal.CHROMATIC;
                 }
@@ -261,6 +287,8 @@ final class PageColorClassifier {
         } catch (Exception e) {
             LOG.log(Level.FINE, "Form XObject classification failed", e);
             return Signal.NONE;
+        } finally {
+            activeForms.remove(form);
         }
     }
 
@@ -323,7 +351,7 @@ final class PageColorClassifier {
 
     /**
      * For a {@code DeviceGray}/{@code CalGray}/{@code ICCBased(N=1)} image, this
-     * sampler decodes a short prefix of the image stream and reports
+     * examines the decoded image stream and reports
      * {@link Signal#GRAY_BW} if every pixel snaps to 0 or to its max-value
      * (i.e. all black or white), or {@link Signal#GRAY_MIDTONE} if any
      * midtone is present. Falls back to {@code GRAY_BW} when the image is
@@ -337,30 +365,40 @@ final class PageColorClassifier {
         if (bits <= 1) {
             return Signal.GRAY_BW;
         }
-        // For multi-bit grayscale: sample the decoded bytes and check for
-        // anything that isn't pure 0 or pure max. Decode only the first 8 KB
-        // to keep this cheap on large images.
+        // Decoding already materializes the complete image. A prefix can be a
+        // white margin even when later pixels contain midtones, so inspect all
+        // decoded samples before classifying the image as black and white.
         try {
             byte[] data = xobject.getDecodedData();
             if (data == null || data.length == 0) {
                 return Signal.GRAY_BW;
             }
-            int max = (1 << bits) - 1;
-            int samplesToCheck = Math.min(data.length, 8192);
-            for (int i = 0; i < samplesToCheck; i++) {
-                int v = data[i] & 0xFF;
-                if (bits == 8) {
-                    if (v != 0 && v != max) {
-                        return Signal.GRAY_MIDTONE;
-                    }
-                } else {
-                    // For 2/4-bit images the byte holds multiple samples — but
-                    // the byte-level "all 0x00 or all 0xFF" check is still a
-                    // good cheap proxy.
-                    if (v != 0 && v != 0xFF) {
-                        return Signal.GRAY_MIDTONE;
+            if (bits == 8) {
+                for (byte sample : data) {
+                    int v = sample & 0xFF;
+                    if (v != 0 && v != 255) return Signal.GRAY_MIDTONE;
+                }
+            } else if (bits == 16) {
+                for (int i = 0; i + 1 < data.length; i += 2) {
+                    int value = ((data[i] & 0xFF) << 8) | (data[i + 1] & 0xFF);
+                    if (value != 0 && value != 65535) return Signal.GRAY_MIDTONE;
+                }
+            } else if (bits == 2 || bits == 4) {
+                PdfBase widthRaw = xobject.get(PdfName.of("Width"));
+                int width = widthRaw instanceof org.aspose.pdf.engine.pdfobjects.PdfInteger
+                        ? ((org.aspose.pdf.engine.pdfobjects.PdfInteger) widthRaw).intValue() : 0;
+                int perByte = 8 / bits;
+                int rowBytes = width > 0 ? (int) (((long) width * bits + 7) / 8) : data.length;
+                int max = (1 << bits) - 1;
+                for (int i = 0; i < data.length; i++) {
+                    int inRow = rowBytes > 0 ? i % rowBytes : i;
+                    for (int j = 0; j < perByte && (width <= 0 || inRow * perByte + j < width); j++) {
+                        int value = (data[i] >> (8 - bits * (j + 1))) & max;
+                        if (value != 0 && value != max) return Signal.GRAY_MIDTONE;
                     }
                 }
+            } else {
+                return Signal.GRAY_MIDTONE;
             }
             return Signal.GRAY_BW;
         } catch (Exception e) {

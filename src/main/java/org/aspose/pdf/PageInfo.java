@@ -18,14 +18,14 @@ public class PageInfo {
     private boolean isLandscape;
 
     /**
-     * Creates a PageInfo with default A4 dimensions (595 x 842 points) and zero margins.
+     * Creates a PageInfo with default A4 dimensions (595 x 842 points) and default margins.
      */
     public PageInfo() {
         this(595, 842);
     }
 
     /**
-     * Creates a PageInfo with the specified dimensions and zero margins.
+     * Creates a PageInfo with the specified dimensions and default margins.
      *
      * @param width  the page width in points
      * @param height the page height in points
@@ -34,12 +34,8 @@ public class PageInfo {
         this.width = width;
         this.height = height;
         this.isLandscape = width > height;
-        // Aspose's Page.PageInfo.Margin default is 90pt on every side
-        // (~1.25 inch). Match that so visual templates produced against the
-        // Aspose default line up with our rendered output when callers do
-        // not override, and so absorber-based tests that assert absolute
-        // X-positions (e.g. 90 + firstLineIndent) match.
-        this.margin = new MarginInfo(90, 90, 90, 90);
+        // Aspose.PDF for Java defaults to 72pt vertically and 90pt horizontally.
+        this.margin = new MarginInfo(72, 72, 90, 90);
         LOG.fine(() -> "PageInfo created: " + width + " x " + height);
     }
 

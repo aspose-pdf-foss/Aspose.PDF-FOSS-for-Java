@@ -108,6 +108,8 @@ public final class TaggedSdmEnricher {
     private double[] pageAcw = new double[0];
     /** page dictionary identity -> page object number. */
     private final Map<PdfDictionary, Integer> pageDictToObjNum = new IdentityHashMap<>();
+    private final Map<PdfDictionary, Boolean> selectedBranches = new IdentityHashMap<>();
+    private PdfDictionary selectedPage;
     /** original top-level index of every shallow block. */
     private final Map<SdmBlock, Integer> origIndex = new IdentityHashMap<>();
     /** blocks already claimed by a structure element. */
@@ -202,6 +204,18 @@ public final class TaggedSdmEnricher {
      * @throws IOException if page content cannot be read
      */
     public boolean enrich(Document doc, SdmDocument sdm, PgmModel pgm) throws IOException {
+        return enrich(doc, sdm, pgm, 0);
+    }
+
+    /** Enriches a projection, optionally restricting structure to one source page.
+     * @param doc source document
+     * @param sdm semantic projection
+     * @param pgm geometry projection
+     * @param pageNumber one-based page, or zero for all pages
+     * @return whether a structure tree was applied
+     * @throws IOException if source content cannot be read
+     */
+    public boolean enrich(Document doc, SdmDocument sdm, PgmModel pgm, int pageNumber) throws IOException {
         if (doc == null || sdm == null) {
             return false;
         }
@@ -211,6 +225,13 @@ public final class TaggedSdmEnricher {
         PdfBase str = resolve(doc.getCatalog().get("StructTreeRoot"));
         StructTreeRoot root = new StructTreeRoot((PdfDictionary) str, null);
         this.roleMap = root.getRoleMap();
+        if (pageNumber != 0) {
+            selectedPage = doc.getPages().get(pageNumber).getPdfDictionary();
+            Set<PdfDictionary> visited = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+            for (int i = 0; i < root.getChildren().getCount(); i++) {
+                selectBranch(root.getChildren().get(i), null, visited, doc);
+            }
+        }
 
         this.nsDoc = sdm.getNsDoc();
         this.pageAcw = pgm != null ? SpacingRule.pageAvgCharWidth(pgm) : new double[0];
@@ -343,6 +364,8 @@ public final class TaggedSdmEnricher {
                     if (props instanceof PdfDictionary) {
                         mcid = ((PdfDictionary) props).getInt("MCID", -1);
                     } else if (props != null) {
+                        if (selectedPage == page.getPdfDictionary())
+                            throw new UnsupportedOperationException("Named marked-content properties are not supported for page selection");
                         LOG.fine(() -> "BDC with named /Properties resource skipped (v1 limit)");
                     }
                 }
@@ -420,6 +443,75 @@ public final class TaggedSdmEnricher {
 
     // ------------------------------------------------------------------ walking
 
+    /** Validates the tree and records which branches own selected-page content. */
+    private boolean selectBranch(StructureElement elem, PdfDictionary inherited,
+                                 Set<PdfDictionary> visited, Document doc) throws IOException {
+        PdfDictionary dict = elem.getPdfDictionary();
+        if (!visited.add(dict)) throw new UnsupportedOperationException("Cyclic or shared tagged structure");
+        if (dict.get("Alt") != null || dict.get("ActualText") != null || dict.get("E") != null)
+            throw new UnsupportedOperationException("Tagged replacement or alternate text cannot be safely attributed to one page");
+        PdfBase rawPage = dict.get("Pg");
+        PdfBase resolvedPage = resolve(rawPage);
+        if (rawPage != null && !(resolvedPage instanceof PdfDictionary))
+            throw new UnsupportedOperationException("Unresolved tagged page reference");
+        PdfDictionary page = resolvedPage instanceof PdfDictionary ? (PdfDictionary) resolvedPage : inherited;
+        PdfBase rawKids = resolve(dict.get("K"));
+        if (dict.get("K") != null && rawKids == null)
+            throw new UnsupportedOperationException("Unresolved tagged structure child");
+        if (rawKids == null && dict.get("S") != null)
+            throw new UnsupportedOperationException("Tagged leaf has no attributable content");
+        if (rawKids instanceof PdfArray) {
+            PdfArray array = (PdfArray) rawKids;
+            for (int i = 0; i < array.size(); i++) validateRawKid(resolve(array.get(i)));
+        } else if (rawKids != null) {
+            validateRawKid(rawKids);
+        }
+        boolean included = false;
+        for (Object kid : elem.getAllKids()) {
+            if (kid instanceof StructureElement) {
+                included |= selectBranch((StructureElement) kid, page, visited, doc);
+            } else if (kid instanceof MarkedContentReference) {
+                MarkedContentReference mcr = (MarkedContentReference) kid;
+                PdfDictionary owner = mcr.getPage() != null ? mcr.getPage() : page;
+                boolean found = false;
+                for (int i = 1; i <= doc.getPages().getCount(); i++) {
+                    if (doc.getPages().get(i).getPdfDictionary() == owner) { found = true; break; }
+                }
+                if (!found || mcr.getMCID() < 0)
+                    throw new UnsupportedOperationException("Ambiguous marked-content page or MCID");
+                included |= owner == selectedPage;
+            } else {
+                throw new UnsupportedOperationException("Tagged object references are not supported for page selection");
+            }
+        }
+        selectedBranches.put(dict, included);
+        return included;
+    }
+
+    private static void validateRawKid(PdfBase kid) {
+        if (kid instanceof org.aspose.pdf.engine.pdfobjects.PdfInteger) return;
+        if (!(kid instanceof PdfDictionary))
+            throw new UnsupportedOperationException("Unsupported tagged structure child");
+        PdfDictionary d = (PdfDictionary) kid;
+        if ("OBJR".equals(d.getNameAsString("Type")) || d.get("Stm") != null)
+            throw new UnsupportedOperationException("Tagged object or stream references are not supported for page selection");
+        if (d.get("Pg") != null && !(resolve(d.get("Pg")) instanceof PdfDictionary))
+            throw new UnsupportedOperationException("Unresolved tagged page reference");
+    }
+
+    private List<Object> selectedKids(StructureElement elem) {
+        List<Object> all = elem.getAllKids();
+        if (selectedPage == null) return all;
+        List<Object> filtered = new ArrayList<>();
+        for (Object kid : all) {
+            if (!(kid instanceof StructureElement)
+                    || Boolean.TRUE.equals(selectedBranches.get(((StructureElement) kid).getPdfDictionary()))) {
+                filtered.add(kid);
+            }
+        }
+        return filtered;
+    }
+
     private String typeOf(StructureElement elem) {
         String s = elem.getPdfDictionary().getNameAsString("S");
         if (s == null) {
@@ -452,6 +544,7 @@ public final class TaggedSdmEnricher {
      * {@code headingDepth} tracks Sect nesting for level-less {@code H} elements.
      */
     private void walkElement(StructureElement elem, PdfDictionary pageDict, int sectDepth) {
+        if (selectedPage != null && !Boolean.TRUE.equals(selectedBranches.get(elem.getPdfDictionary()))) return;
         String type = typeOf(elem);
         if (type == null) {
             recurseChildren(elem, pageDict, sectDepth);
@@ -543,12 +636,13 @@ public final class TaggedSdmEnricher {
                 }
             }
         } catch (RuntimeException e) {
+            if (selectedPage != null) throw e;
             LOG.warning("tagged enrichment: element " + type + " failed (" + e + ") — content falls through");
         }
     }
 
     private void recurseChildren(StructureElement elem, PdfDictionary pageDict, int sectDepth) {
-        for (Object kid : elem.getAllKids()) {
+        for (Object kid : selectedKids(elem)) {
             if (kid instanceof StructureElement) {
                 walkElement((StructureElement) kid, pageDict, sectDepth);
             }
@@ -557,7 +651,7 @@ public final class TaggedSdmEnricher {
 
     /** Recurses only into BLOCK-typed children (inline kids were claimed already). */
     private void recurseBlockChildren(StructureElement elem, PdfDictionary pageDict, int sectDepth) {
-        for (Object kid : elem.getAllKids()) {
+        for (Object kid : selectedKids(elem)) {
             if (kid instanceof StructureElement) {
                 StructureElement child = (StructureElement) kid;
                 String t = typeOf(child);
@@ -596,7 +690,7 @@ public final class TaggedSdmEnricher {
         List<ListItem> items = new ArrayList<>();
         Boolean ordered = null;
         Integer start = null;
-        for (Object kid : list.getAllKids()) {
+        for (Object kid : selectedKids(list)) {
             if (!(kid instanceof StructureElement)) {
                 continue;
             }
@@ -607,7 +701,7 @@ public final class TaggedSdmEnricher {
             }
             PdfDictionary liPg = pageOrInherited(li, pageDict);
             ListItem item = new ListItem();
-            for (Object liKid : li.getAllKids()) {
+            for (Object liKid : selectedKids(li)) {
                 if (!(liKid instanceof StructureElement)) {
                     continue;
                 }
@@ -644,7 +738,7 @@ public final class TaggedSdmEnricher {
 
     private Table buildTable(StructureElement table, PdfDictionary pageDict, int sectDepth) {
         Table out = new Table();
-        for (Object kid : table.getAllKids()) {
+        for (Object kid : selectedKids(table)) {
             if (!(kid instanceof StructureElement)) {
                 continue;
             }
@@ -656,7 +750,7 @@ public final class TaggedSdmEnricher {
             } else if ("THead".equals(t) || "TBody".equals(t) || "TFoot".equals(t)) {
                 TableRow.Kind kind = "THead".equals(t) ? TableRow.Kind.HEADER
                         : "TFoot".equals(t) ? TableRow.Kind.FOOTER : TableRow.Kind.BODY;
-                for (Object trKid : child.getAllKids()) {
+                for (Object trKid : selectedKids(child)) {
                     if (trKid instanceof StructureElement
                             && "TR".equals(typeOf((StructureElement) trKid))) {
                         StructureElement tr = (StructureElement) trKid;
@@ -682,7 +776,7 @@ public final class TaggedSdmEnricher {
     private TableRow buildRow(StructureElement tr, PdfDictionary pageDict,
                               TableRow.Kind kind, int sectDepth) {
         TableRow row = new TableRow(kind);
-        for (Object kid : tr.getAllKids()) {
+        for (Object kid : selectedKids(tr)) {
             if (!(kid instanceof StructureElement)) {
                 continue;
             }
@@ -771,7 +865,7 @@ public final class TaggedSdmEnricher {
         if (level > 64) {
             return; // degenerate nesting — cap alongside the cycle guard
         }
-        for (Object kid : toc.getAllKids()) {
+        for (Object kid : selectedKids(toc)) {
             if (!(kid instanceof StructureElement)) {
                 continue;
             }
@@ -791,7 +885,7 @@ public final class TaggedSdmEnricher {
                 }
                 block.getEntries().add(new TocEntry(level, text.toString(), null));
                 // nested TOC inside the TOCI → deeper entries
-                for (Object sub : child.getAllKids()) {
+                for (Object sub : selectedKids(child)) {
                     if (sub instanceof StructureElement
                             && "TOC".equals(typeOf((StructureElement) sub))) {
                         StructureElement subToc = (StructureElement) sub;
@@ -926,7 +1020,7 @@ public final class TaggedSdmEnricher {
                                                         PdfDictionary pageDict) {
         List<MarkedContentReference> out = new ArrayList<>();
         PdfDictionary pg = pageOrInherited(elem, pageDict);
-        for (Object kid : elem.getAllKids()) {
+        for (Object kid : selectedKids(elem)) {
             if (kid instanceof MarkedContentReference) {
                 MarkedContentReference mcr = (MarkedContentReference) kid;
                 out.add(mcr.getPage() != null ? mcr

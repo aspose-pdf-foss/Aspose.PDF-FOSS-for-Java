@@ -39,6 +39,26 @@ public class WidgetAnnotation extends Annotation {
         dict.set(PdfName.of("Subtype"), PdfName.of("Widget"));
     }
 
+    /** Returns the action invoked when the widget is activated.
+     * @return the activation action, or null if none is present
+     * @throws IOException if an indirect action cannot be read
+     */
+    public PdfAction getOnActivated() throws IOException {
+        // ISO 32000-1, Table 168: /A is the annotation's activation action.
+        PdfBase action = dict.get("A");
+        if (action instanceof PdfObjectReference) action = ((PdfObjectReference) action).dereference();
+        return action instanceof PdfDictionary
+                ? PdfAction.fromDictionary((PdfDictionary) action, page != null ? page.getOwningDocument() : null)
+                : null;
+    }
+
+    /** Sets the action invoked when the widget is activated.
+     * @param action the activation action, or null to remove it
+     */
+    public void setOnActivated(PdfAction action) {
+        dict.set("A", action == null ? null : action.getPdfDictionary());
+    }
+
     /**
      * Returns the field type (/FT), e.g. "Tx", "Btn", "Ch", "Sig".
      *

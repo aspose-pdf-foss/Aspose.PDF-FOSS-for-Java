@@ -13,6 +13,41 @@ import static org.junit.jupiter.api.Assertions.*;
 public class CssStyleParserTest {
 
     @Test
+    public void testRelativeSizesUseExplicitParentForLonghandAndShorthand() {
+        CssContext ctx = new CssContext();
+        CssStyleParser.applyInlineStyle(ctx, "font-size:36px; font-size:125%", 10.5);
+        assertEquals(13.125, ctx.getFontSize(), .001);
+        CssStyleParser.applyInlineStyle(ctx, "font:italic 2em/1.5 serif", 10.5);
+        assertEquals(21, ctx.getFontSize(), .001);
+        assertEquals(31.5, ctx.getLineHeight(), .001);
+        CssStyleParser.applyInlineStyle(ctx, "font-size:2em", 0);
+        assertEquals(0, ctx.getFontSize(), .001);
+    }
+
+    @Test
+    public void testFontShorthandSetsFamilySizeWeightAndLeading() {
+        CssContext ctx = new CssContext();
+        CssStyleParser.applyInlineStyle(ctx, "font:italic bold 16px/1.5 'Times New Roman', serif");
+        assertEquals(12, ctx.getFontSize(), .001);
+        assertEquals(18, ctx.getLineHeight(), .001);
+        assertEquals("Times New Roman", ctx.getFontFamily());
+        assertTrue(ctx.isBold());
+        assertTrue(ctx.isItalic());
+    }
+
+    @Test
+    public void testFontKeywordAndShorthandResetInheritedStyle() {
+        CssContext ctx = new CssContext();
+        ctx.setBold(true);
+        ctx.setItalic(true);
+        CssStyleParser.applyInlineStyle(ctx, "font:small Verdana");
+        assertEquals(9.75, ctx.getFontSize(), .001);
+        assertEquals("Verdana", ctx.getFontFamily());
+        assertFalse(ctx.isBold());
+        assertFalse(ctx.isItalic());
+    }
+
+    @Test
     public void testParseFontSizePx() {
         assertEquals(14.0, CssStyleParser.parseDimension("14px", 12), 0.01);
     }

@@ -15,6 +15,7 @@ public class GlyphPosition {
     private final String text;
     private final double adjustment;
     private final boolean isText;
+    private final boolean usePosition;
 
     /**
      * Creates a text glyph position with no adjustment.
@@ -25,6 +26,7 @@ public class GlyphPosition {
         this.text = text;
         this.adjustment = 0;
         this.isText = true;
+        this.usePosition = false;
     }
 
     /**
@@ -36,6 +38,7 @@ public class GlyphPosition {
         this.text = null;
         this.adjustment = adjustment;
         this.isText = false;
+        this.usePosition = true;
     }
 
     /**
@@ -48,6 +51,7 @@ public class GlyphPosition {
         this.text = text;
         this.adjustment = adjustment;
         this.isText = true;
+        this.usePosition = true;
     }
 
     /**
@@ -66,6 +70,24 @@ public class GlyphPosition {
      */
     public double getAdjustment() {
         return adjustment;
+    }
+
+    /**
+     * Returns the text position adjustment.
+     *
+     * @return the adjustment in thousandths of text space units
+     */
+    public double getPosition() {
+        return adjustment;
+    }
+
+    /**
+     * Returns whether an adjustment was explicitly supplied.
+     *
+     * @return true if the adjustment is present, including an explicit zero
+     */
+    public boolean isUsePosition() {
+        return usePosition;
     }
 
     /**

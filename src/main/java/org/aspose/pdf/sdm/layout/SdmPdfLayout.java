@@ -48,6 +48,13 @@ import org.aspose.pdf.sdm.TextStyle;
  */
 public final class SdmPdfLayout {
 
+    // Null leaves non-HTML SDM callers' field appearances unchanged.
+    private Boolean showHtmlFieldBorders;
+
+    /** Sets whether HTML form widgets receive visible borders.
+     * @param value whether to draw borders on HTML form widgets */
+    public void setShowHtmlFieldBorders(boolean value) { showHtmlFieldBorders = value; }
+
     private static final double DEFAULT_SIZE = 12.0;
     private static final String DEFAULT_FONT = "Helvetica";
     /** Heading level (1..6) → point size. */
@@ -58,15 +65,19 @@ public final class SdmPdfLayout {
     /** A wrappable (non-nowrap) cell contributes at most this to a table's
      *  preferred width — a long prose cell should wrap, not widen the page. */
     private static final double PREFERRED_WRAP_CAP = 140.0;
+    /** Maximum default-user-space page dimension in ISO 32000-1, 7.7.3.3. */
+    private static final double MAX_PAGE_HEIGHT = 14400.0;
 
     /** The layout result: the produced document and the diagnostics report. */
     public static final class Result {
         private final Document document;
         private final LayoutReport report;
+        private final double contentHeight;
 
-        Result(Document document, LayoutReport report) {
+        Result(Document document, LayoutReport report, double contentHeight) {
             this.document = document;
             this.report = report;
+            this.contentHeight = contentHeight;
         }
 
         /** @return the produced PDF document. */
@@ -84,17 +95,88 @@ public final class SdmPdfLayout {
      * @return the produced document + layout report
      */
     public Result render(SdmDocument sdm, PageSetup setup) {
-        Result first = renderPass(sdm, setup, 0);
+        Result first = renderPass(sdm, setup, 0, false);
         // A NUMPAGES furniture token needs the total page count, which is only
         // known after a full layout — run a second, identical pass with it.
         if (setup != null && furnitureUsesNumPages(setup)) {
             try {
-                return renderPass(sdm, setup, first.getDocument().getPages().getCount());
+                return renderPass(sdm, setup, first.getDocument().getPages().getCount(), false);
             } catch (java.io.IOException e) {
                 return first; // cannot count pages — keep the single-pass result
             }
         }
         return first;
+    }
+
+    /**
+     * Renders flowing content on one page, growing its height to fit.
+     *
+     * @param sdm the source document model
+     * @param setup requested width, minimum height and margins; may be null
+     * @return the resulting single-page document and diagnostics
+     * @throws IllegalStateException when the content cannot be represented as a PDF page
+     */
+    public Result renderSinglePage(SdmDocument sdm, PageSetup setup) {
+        PageSetup base = setup != null ? new PageSetup(setup) : PageSetup.letter();
+        PageSetup measureSetup = new PageSetup(base);
+        measureSetup.setPageHeight(MAX_PAGE_HEIGHT);
+        Result measured = renderPass(sdm, measureSetup, 0, true);
+        double required = measured.contentHeight + (base.getPageHeight() - base.getContentTop(1)) + base.getContentBottom(1);
+        try {
+            measured.getDocument().close();
+        } catch (java.io.IOException ex) {
+            throw new IllegalStateException("Cannot close HTML layout measurement", ex);
+        }
+        base.setPageHeight(Math.max(base.getPageHeight(), required));
+        Result result = renderPass(sdm, base, 0, true);
+        scaleOversizedPage(result.getDocument(), base);
+        return result;
+    }
+
+    /**
+     * ISO 32000-1 Table 30 and Annex C: /UserUnit enlarges default user
+     * space while keeping the page boxes within the recommended 14400 units.
+     * Layout is performed in points first so line wrapping and font metrics
+     * retain their normal physical sizes; a single page CTM converts those
+     * coordinates to the enlarged default user space.
+     */
+    private static void scaleOversizedPage(Document document, PageSetup setup) {
+        double extent = Math.max(setup.getPageWidth(), setup.getPageHeight());
+        if (extent <= MAX_PAGE_HEIGHT) return;
+        double unit = Math.ceil(extent / MAX_PAGE_HEIGHT);
+        if (!Double.isFinite(unit) || unit > 75000) {
+            throw new IllegalStateException("Single-page HTML exceeds the supported PDF UserUnit range");
+        }
+        try {
+            Page page = document.getPages().get(1);
+            PdfDictionary dict = page.getPdfDictionary();
+            org.aspose.pdf.engine.pdfobjects.PdfBase content = dict.get(PdfName.CONTENTS);
+            if (!(content instanceof PdfStream)) {
+                throw new IllegalStateException("Single-page HTML content stream is unavailable");
+            }
+            PdfStream stream = (PdfStream) content;
+            byte[] original = stream.getDecodedData();
+            double scale = 1.0 / unit;
+            String prefix = String.format(java.util.Locale.ROOT, "q\n%.10f 0 0 %.10f 0 0 cm\n", scale, scale);
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(original.length + 80);
+            out.write(prefix.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            out.write(original);
+            out.write("\nQ\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            stream.setDecodedData(out.toByteArray());
+            // Annotation rectangles are in default user space and do not use
+            // the content stream's CTM (ISO 32000-1 12.5.2, Table 164).
+            for (org.aspose.pdf.annotations.Annotation annotation : page.getAnnotations()) {
+                org.aspose.pdf.Rectangle r = annotation.getRect();
+                if (r != null && r.getWidth() > 0 && r.getHeight() > 0) {
+                    annotation.setRect(new org.aspose.pdf.Rectangle(r.getLLX() * scale, r.getLLY() * scale,
+                            r.getURX() * scale, r.getURY() * scale));
+                }
+            }
+            page.setPageSize(setup.getPageWidth() * scale, setup.getPageHeight() * scale);
+            dict.set("UserUnit", new org.aspose.pdf.engine.pdfobjects.PdfFloat(unit));
+        } catch (java.io.IOException ex) {
+            throw new IllegalStateException("Cannot scale the single-page HTML output", ex);
+        }
     }
 
     private static boolean furnitureUsesNumPages(PageSetup setup) {
@@ -172,7 +254,7 @@ public final class SdmPdfLayout {
         return xlsxPlacements;
     }
 
-    private Result renderPass(SdmDocument sdm, PageSetup setup, int totalPages) {
+    private Result renderPass(SdmDocument sdm, PageSetup setup, int totalPages, boolean singlePage) {
         if (sdm == null) {
             throw new IllegalArgumentException("sdm must not be null");
         }
@@ -196,16 +278,28 @@ public final class SdmPdfLayout {
             setup = new PageSetup(setup);
             setup.setPageWidth(newContent + setup.getMarginLeft() + setup.getMarginRight());
         }
-        LayoutState st = new LayoutState(setup);
+        LayoutState st = new LayoutState(setup, this);
+        String canvasColor = sdm.getMetadata().getCustom().get("html-canvas-background");
+        if (canvasColor != null) {
+            try { st.htmlCanvasBackground = Integer.valueOf(canvasColor); }
+            catch (NumberFormatException ignored) { /* Ignore invalid external metadata. */ }
+        }
+        for (SdmBlock block : sdm.getChildren()) {
+            if (block.getAttributes().containsKey("html-fixed-edge")) st.fixedBoxes.add(block);
+        }
+        st.singlePage = singlePage;
         st.resources = sdm.getResources();
         st.totalPages = totalPages;
         st.newPage();
         double x = setup.getMarginLeft();
         double width = setup.getContentWidth();
         for (SdmBlock b : sdm.getChildren()) {
-            layoutBlock(b, st, x, width, sdm.getChildren(), sdm.getChildren().indexOf(b));
+            if (!b.getAttributes().containsKey("html-fixed-edge")) {
+                layoutBlock(b, st, x, width, sdm.getChildren(), sdm.getChildren().indexOf(b));
+            }
         }
         st.finishPage();
+        st.resolveHtmlLinks();
         st.subsetUnicodeFonts();
         // A trailing page that never received ink (only spacers/page-breaks ran
         // onto it) is an artifact — drop it.
@@ -213,7 +307,48 @@ public final class SdmPdfLayout {
             st.pages.delete(st.pages.getCount());
         }
         st.report.setPageCount(st.pages.getCount());
-        return new Result(st.doc, st.report);
+        return new Result(st.doc, st.report, st.contentTop() - st.cursorY);
+    }
+
+    /** Paints fixed HTML boxes on every page after the flowing content.
+     * The measurement pass uses the regular layout engine, so multiline boxes
+     * anchored at the bottom are positioned by their actual height. */
+    private void drawFixedBoxes(LayoutState st) {
+        if (st.fixedBoxes.isEmpty()) return;
+        double savedY = st.cursorY;
+        boolean savedDrew = st.drewOnPage;
+        boolean savedSuppress = st.suppressNewPage;
+        boolean savedMeasuring = st.measuring;
+        ContentStreamBuilder savedBuilder = st.builder;
+        ContentStreamBuilder savedBackground = st.background;
+        try {
+            st.suppressNewPage = true;
+            for (SdmBlock block : st.fixedBoxes) {
+                double width = st.setup.getContentWidth();
+                st.builder = new ContentStreamBuilder();
+                st.background = new ContentStreamBuilder();
+                st.measuring = true;
+                st.cursorY = 100000;
+                layoutBlock(block, st, st.setup.getMarginLeft(), width, st.fixedBoxes, 0);
+                double height = Math.max(0, 100000 - st.cursorY);
+                st.builder = savedBuilder;
+                st.background = savedBackground;
+                st.measuring = savedMeasuring;
+                Object off = block.getAttributes().get("html-fixed-offset");
+                double offset = off instanceof Number ? ((Number) off).doubleValue() : 0;
+                st.cursorY = "bottom".equals(block.getAttributes().get("html-fixed-edge"))
+                        ? st.contentBottom() + offset + height
+                        : st.contentTop() - offset;
+                layoutBlock(block, st, st.setup.getMarginLeft(), width, st.fixedBoxes, 0);
+            }
+        } finally {
+            st.builder = savedBuilder;
+            st.background = savedBackground;
+            st.cursorY = savedY;
+            st.drewOnPage = savedDrew;
+            st.suppressNewPage = savedSuppress;
+            st.measuring = savedMeasuring;
+        }
     }
 
     // ---- block dispatch ----------------------------------------------------
@@ -226,7 +361,7 @@ public final class SdmPdfLayout {
         // marks the page as "drawn", so the flow-empty guard on page-break-before
         // would otherwise collapse every page onto the first. Each page may carry
         // its own size (heterogeneous / rotated originals).
-        if (Boolean.TRUE.equals(b.getAttributes().get("force-new-page")) && !st.suppressNewPage) {
+        if (Boolean.TRUE.equals(b.getAttributes().get("force-new-page")) && !st.suppressNewPage && !st.singlePage) {
             Object pw = b.getAttributes().get("page-w-pt");
             Object ph = b.getAttributes().get("page-h-pt");
             if (pw instanceof Number && ph instanceof Number) {
@@ -254,10 +389,19 @@ public final class SdmPdfLayout {
         }
         // Explicit page break (DOCX w:br type="page" / w:pageBreakBefore): the
         // block starts a fresh page unless the current one is still empty.
-        if (Boolean.TRUE.equals(b.getAttributes().get("page-break-before"))
-                && !st.suppressNewPage && !st.pageIsEmpty()) {
+        // CSS Fragmentation 3 section 3.1 excludes absolutely positioned boxes
+        // from forced breaks; a pending break from earlier normal flow is retained.
+        boolean absoluteHtml = "absolute".equals(b.getAttributes().get("html-position"));
+        if (!absoluteHtml && (st.pendingHtmlBreak || Boolean.TRUE.equals(b.getAttributes().get("page-break-before")))
+                && !st.suppressNewPage && !st.singlePage && !st.pageIsEmpty()) {
             debugBreak("explicit:" + b.getType(), st, 0);
             st.newPage();
+        }
+        if (!absoluteHtml && !st.suppressNewPage && !st.singlePage) st.pendingHtmlBreak = false;
+        Object htmlAnchor = b.getAttributes().get("html-anchor");
+        if (!st.measuring && htmlAnchor instanceof String && st.page != null) {
+            st.htmlAnchors.putIfAbsent((String) htmlAnchor,
+                    new double[] {st.pages.getCount(), st.cursorY});
         }
         BlockStyle bs = b.getStyle();
         double spaceBefore = bs != null ? bs.getSpaceBefore() : 0;
@@ -266,6 +410,28 @@ public final class SdmPdfLayout {
         double indentEnd = bs != null ? bs.getIndentEnd() : 0;
         double bx = x + indentStart;
         double bw = width - indentStart - indentEnd;
+        String htmlPosition = (String) b.getAttributes().get("html-position");
+        boolean absolute = "absolute".equals(htmlPosition);
+        boolean relative = "relative".equals(htmlPosition);
+        double flowY = st.cursorY;
+        boolean savedSuppress = st.suppressNewPage;
+        double relativeTop = 0;
+        if (absolute || relative) {
+            Object left = b.getAttributes().get("html-position-left");
+            Object top = b.getAttributes().get("html-position-top");
+            Object requestedWidth = b.getAttributes().get("html-position-width");
+            if (requestedWidth instanceof Number) bw = ((Number) requestedWidth).doubleValue();
+            if (absolute) {
+                double[] containing = st.htmlContainingBlocks.peek();
+                if (left instanceof Number) bx = (containing == null ? x : containing[0]) + ((Number) left).doubleValue();
+                if (top instanceof Number) st.cursorY = (containing == null ? st.contentTop() : containing[1])
+                        - ((Number) top).doubleValue();
+                st.suppressNewPage = true;
+            } else {
+                if (left instanceof Number) bx += ((Number) left).doubleValue();
+                if (top instanceof Number) { relativeTop = ((Number) top).doubleValue(); st.cursorY -= relativeTop; }
+            }
+        }
         st.cursorY -= spaceBefore;
         // Space-before is FLEXIBLE whitespace: when the gap alone (not the
         // content) would push past the page bottom, Word swallows the excess
@@ -274,7 +440,7 @@ public final class SdmPdfLayout {
         // Clamps only downward drift caused by the gap; never raises the cursor
         // above where it already was.
         if (spaceBefore > 0 && !st.suppressNewPage) {
-            double floor = st.setup.getContentBottom() + 12;
+            double floor = st.contentBottom() + 12;
             if (st.cursorY < floor) {
                 st.cursorY = Math.min(st.cursorY + spaceBefore, floor);
             }
@@ -386,11 +552,16 @@ public final class SdmPdfLayout {
                     // one paragraph) needs per-run fonts; the single-font block
                     // path can only pick one. Route only the mixed, plain-flow case
                     // here so uniform paragraphs keep the tuned single-font path.
-                    if (!"exact".equals(lineRuleOf(b)) && hasMixedInlineStyles(p.getInline())) {
-                        drawStyledInlineBlock(p.getInline(), st, bx, bw, f, bs);
+                    if (!"exact".equals(lineRuleOf(b)) && (hasMixedInlineStyles(p.getInline())
+                            || hasInlinePositioning(p.getInline()))) {
+                        boolean avoid = Boolean.TRUE.equals(b.getAttributes().get("html-avoid-page-break-inside"))
+                                && !b.getAttributes().containsKey("html-anchor")
+                                && !hasInlinePositioning(p.getInline()) && !hasInlineLinks(p.getInline());
+                        drawStyledInlineBlock(p.getInline(), st, bx, bw, f, bs, avoid);
                     } else {
                         drawInlineBlock(inlineText(p.getInline()), st, bx, bw, f.family, f.size,
-                                f.bold, f.italic, f.color, bs, forcedLineOf(b), lineRuleOf(b));
+                                f.bold, f.italic, f.color, bs, forcedLineOf(b), lineRuleOf(b),
+                                Integer.MAX_VALUE, Boolean.TRUE.equals(b.getAttributes().get("html-avoid-page-break-inside")));
                     }
                 }
                 addLinkAnnotations(p.getInline(), st, bx, bw, pLinkTop);
@@ -398,11 +569,73 @@ public final class SdmPdfLayout {
             }
             case CONTAINER: {
                 Container cont = (Container) b;
-                if (Boolean.TRUE.equals(cont.getAttributes().get("column-layout"))
-                        && layoutColumns(cont, st, bx, bw)) {
+                if (layoutSimpleFixedBorderBox(cont, st, bx, bw)) break;
+                double marginTop = displayPt(cont, "html-box-margin-top");
+                double marginBottom = displayPt(cont, "html-box-margin-bottom");
+                double marginLeft = displayPt(cont, "html-box-margin-left");
+                double marginRight = displayPt(cont, "html-box-margin-right");
+                if (marginTop > 0) { ensureSpace(st, marginTop); st.cursorY -= marginTop; }
+                bx += marginLeft; bw = Math.max(0, bw - marginLeft - marginRight);
+                double boxX = bx, boxWidth = bw;
+                HtmlBoxBackground boxBackground = st.openBoxBackground(cont, boxX, boxWidth);
+                HtmlBoxBorder boxBorder = st.openBoxBorder(cont, boxX, boxWidth);
+                boolean containing = absolute || relative;
+                if (containing) st.htmlContainingBlocks.push(new double[] {bx, st.cursorY});
+                double paddingTop = displayPt(cont, "html-padding-top");
+                double paddingBottom = displayPt(cont, "html-padding-bottom");
+                if (paddingTop > 0) { ensureSpace(st, paddingTop); st.cursorY -= paddingTop; }
+                double contentStart = st.cursorY;
+                int contentStartPage = st.pages.getCount();
+                Object insetValue = cont.getAttributes().get("html-content-left-inset");
+                double inset = insetValue instanceof Number ? Math.max(0, ((Number) insetValue).doubleValue()) : 0;
+                inset = Math.min(inset, Math.max(0, bw));
+                bx += inset;
+                bw -= inset;
+                if ((Boolean.TRUE.equals(cont.getAttributes().get("html-multicol-simple"))
+                        && layoutSimpleMulticol(cont, st, bx, bw))
+                        || (Boolean.TRUE.equals(cont.getAttributes().get("column-layout"))
+                        && layoutColumns(cont, st, bx, bw))) {
+                    if (paddingBottom > 0) { ensureSpace(st, paddingBottom); st.cursorY -= paddingBottom; }
+                    if (containing) st.htmlContainingBlocks.pop();
+                    st.closeBoxBorder(boxBorder);
+                    st.closeBoxBackground(boxBackground);
+                    if (marginBottom > 0) { ensureSpace(st, marginBottom); st.cursorY -= marginBottom; }
                     break;
                 }
-                layoutChildren(cont.getChildren(), st, bx, bw);
+                Object authoredHeight = cont.getAttributes().get("html-height");
+                if (authoredHeight instanceof Number && !st.suppressNewPage && !st.singlePage
+                        && hasOnlyPositionedContents(cont)) {
+                    layoutPositionedFragments(cont, st, bx, bw, ((Number) authoredHeight).doubleValue(), containing);
+                } else {
+                    layoutChildren(cont.getChildren(), st, bx, bw);
+                    // A definite CSS height reserves at least the content-box
+                    // height when it fits this page; general fragmented boxes
+                    // require a separate layout path.
+                    if (Boolean.TRUE.equals(cont.getAttributes().get("html-normal-height"))
+                            && authoredHeight instanceof Number && st.pages.getCount() == contentStartPage) {
+                        double height = ((Number) authoredHeight).doubleValue();
+                        double target = contentStart - height;
+                        if (Double.isFinite(height) && height > 0 && target >= st.contentBottom() - 0.001) {
+                            st.cursorY = Math.min(st.cursorY, target);
+                        }
+                    }
+                    Object minHeight = cont.getAttributes().get("html-min-height");
+                    if (minHeight instanceof Number && st.pages.getCount() == contentStartPage) {
+                        double height = ((Number) minHeight).doubleValue();
+                        double target = contentStart - height;
+                        if (Double.isFinite(height) && height > 0 && target >= st.contentBottom() - 0.001) {
+                            if (target < st.cursorY) st.drewOnPage = true;
+                            st.cursorY = Math.min(st.cursorY, target);
+                        }
+                    }
+                }
+                if (paddingBottom > 0) { ensureSpace(st, paddingBottom); st.cursorY -= paddingBottom; }
+                if (containing) st.htmlContainingBlocks.pop();
+                st.closeBoxBorder(boxBorder);
+                st.closeBoxBackground(boxBackground);
+                if (marginBottom > 0) { ensureSpace(st, marginBottom); st.cursorY -= marginBottom; }
+                if (Boolean.TRUE.equals(cont.getAttributes().get("html-empty-full-width-float"))
+                        && st.pages.getCount() == contentStartPage) st.cursorY = contentStart;
                 break;
             }
             case QUOTE:
@@ -419,7 +652,7 @@ public final class SdmPdfLayout {
                 CodeBlock cb = (CodeBlock) b;
                 for (String line : cb.getText().split("\n", -1)) {
                     ensureSpace(st, TextLayoutHelper.getLineHeight("Courier", DEFAULT_SIZE));
-                    st.drawText(line, bx, st.cursorY - DEFAULT_SIZE, "Courier", DEFAULT_SIZE, 0);
+                    st.drawText(expandCodeTabs(line), bx, st.cursorY - DEFAULT_SIZE, "Courier", DEFAULT_SIZE, 0);
                     st.cursorY -= TextLayoutHelper.getLineHeight("Courier", DEFAULT_SIZE);
                 }
                 break;
@@ -469,14 +702,219 @@ public final class SdmPdfLayout {
                     bs.getBorderBottomColor(), bs.getBorderBottomStyle());
         }
         st.cursorY -= spaceAfter;
+        if (absolute) {
+            st.cursorY = flowY;
+            st.suppressNewPage = savedSuppress;
+        } else if (relative) {
+            st.cursorY += relativeTop;
+        }
+        // A forced break after a box is deferred until another flow block
+        // arrives, so a trailing break does not create an extra blank page.
+        if (!absolute && !st.suppressNewPage && !st.measuring && !st.singlePage
+                && Boolean.TRUE.equals(b.getAttributes().get("page-break-after"))) {
+            st.pendingHtmlBreak = true;
+        }
+    }
+
+    /** Lays out a single-paragraph fixed-height content box with padding and a solid border. */
+    private boolean layoutSimpleFixedBorderBox(Container box, LayoutState st, double x, double width) {
+        Object h = box.getAttributes().get("html-height");
+        Object borderWidth = box.getAttributes().get("html-border-width");
+        Object borderColor = box.getAttributes().get("html-border-color");
+        if (!Boolean.TRUE.equals(box.getAttributes().get("html-normal-height"))
+                || !(h instanceof Number) || !(borderWidth instanceof Number) || !(borderColor instanceof Number)
+                || box.getChildren().size() != 1 || !(box.getChildren().get(0) instanceof Paragraph)
+                || displayPt(box, "html-box-margin-top") != 0 || displayPt(box, "html-box-margin-bottom") != 0
+                || box.getAttributes().containsKey("html-box-margin-unresolved")
+                || box.getAttributes().containsKey("html-position")
+                || box.getAttributes().containsKey("html-padding-unresolved")
+                || box.getAttributes().containsKey("html-box-sizing-unsupported")
+                || st.suppressNewPage || st.singlePage || st.measuring) return false;
+        double height = ((Number) h).doubleValue(), border = ((Number) borderWidth).doubleValue();
+        double paddingTop = displayPt(box, "html-padding-top"), paddingBottom = displayPt(box, "html-padding-bottom");
+        double paddingLeft = displayPt(box, "html-padding-left"), paddingRight = displayPt(box, "html-padding-right");
+        // Auto-width normal-flow blocks fill the containing width after their margins.
+        double marginLeft = displayPt(box, "html-box-margin-left"), marginRight = displayPt(box, "html-box-margin-right");
+        x += marginLeft;
+        width -= marginLeft + marginRight;
+        double verticalDecoration = paddingTop + paddingBottom + 2 * border;
+        // CSS Sizing 3: border-box sizes include border and padding, with content floored at zero.
+        boolean borderBox = Boolean.TRUE.equals(box.getAttributes().get("html-box-sizing-border-box"));
+        double contentHeight = borderBox ? Math.max(0, height - verticalDecoration) : height;
+        double total = contentHeight + verticalDecoration;
+        double contentWidth = width - 2 * border - paddingLeft - paddingRight;
+        if (!Double.isFinite(total) || height <= 0 || border <= 0 || contentWidth <= 0
+                || total > st.contentTop() - st.contentBottom() + .001) return false;
+        ContentStreamBuilder savedBuilder = st.builder;
+        double savedY = st.cursorY;
+        boolean savedDrew = st.drewOnPage;
+        double used;
+        try {
+            st.builder = new ContentStreamBuilder();
+            st.cursorY = 100000;
+            st.suppressNewPage = true;
+            st.measuring = true;
+            layoutChildren(box.getChildren(), st, x + border + paddingLeft, contentWidth);
+            used = 100000 - st.cursorY;
+        } finally {
+            st.builder = savedBuilder;
+            st.cursorY = savedY;
+            st.drewOnPage = savedDrew;
+            st.suppressNewPage = false;
+            st.measuring = false;
+        }
+        if (used > contentHeight + .001) return false;
+        if (st.cursorY - total < st.contentBottom() - .001 && !st.pageIsEmpty()) st.newPage();
+        if (st.cursorY - total < st.contentBottom() - .001) return false;
+        // The total is the border-box height after applying box-sizing.
+        double top = st.cursorY, bottom = top - total;
+        int backgroundIndex = st.boxBackgrounds.size();
+        st.cursorY = top - border - paddingTop;
+        layoutChildren(box.getChildren(), st, x + border + paddingLeft, contentWidth);
+        st.cursorY = Math.min(st.cursorY, bottom);
+        int color = ((Number) borderColor).intValue();
+        // Paint the four border strips separately: a transparent content and
+        // padding area must retain the backdrop rather than the border color.
+        st.boxBackgrounds.add(backgroundIndex++, new double[] {x, top - border, width, border, color});
+        st.boxBackgrounds.add(backgroundIndex++, new double[] {x, bottom, width, border, color});
+        st.boxBackgrounds.add(backgroundIndex++, new double[] {x, bottom + border, border, total - 2 * border, color});
+        st.boxBackgrounds.add(backgroundIndex++, new double[] {x + width - border, bottom + border,
+                border, total - 2 * border, color});
+        if (Boolean.TRUE.equals(box.getAttributes().get("html-box-background")) && box.getStyle() != null) {
+            st.boxBackgrounds.add(backgroundIndex, new double[] {x + border, bottom + border,
+                    width - 2 * border, contentHeight + paddingTop + paddingBottom, box.getStyle().getBackground()});
+        }
+        return true;
+    }
+
+    /** True when all painting descendants are outside normal flow. */
+    private static boolean hasOnlyPositionedContents(Container container) {
+        boolean[] hasAbsolute = {false};
+        return positionedOnly(container, hasAbsolute) && hasAbsolute[0];
+    }
+
+    private static boolean positionedOnly(Container container, boolean[] hasAbsolute) {
+        for (SdmBlock child : container.getChildren()) {
+            if ("absolute".equals(child.getAttributes().get("html-position"))) {
+                if (!safePositionedFragment(child)) return false;
+                hasAbsolute[0] = true;
+            } else if (child instanceof Container) {
+                if (!safeFragmentContainer((Container) child)) return false;
+                if (!positionedOnly((Container) child, hasAbsolute)) return false;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Avoid duplicating annotations or painting unclipped backgrounds while fragmenting. */
+    private static boolean safePositionedFragment(SdmBlock block) {
+        if (block.getAttributes().containsKey("html-anchor") || block.getAttributes().containsKey("html-link-href")) return false;
+        BlockStyle style = block.getStyle();
+        if (style != null && (style.getBackground() != 0 || style.getBorderBottomWidth() > 0)) return false;
+        if (block instanceof Container) {
+            Container container = (Container) block;
+            if (!safeFragmentContainer(container)) return false;
+            for (SdmBlock child : container.getChildren()) if (!safePositionedFragment(child)) return false;
+            return true;
+        }
+        if (block instanceof Paragraph) {
+            for (SdmInline inline : ((Paragraph) block).getInline()) if (inline instanceof LinkInline) return false;
+            return true;
+        }
+        return block instanceof Opaque;
+    }
+
+    private static boolean safeFragmentContainer(Container container) {
+        BlockStyle style = container.getStyle();
+        return !container.getAttributes().containsKey("html-anchor")
+                && !container.getAttributes().containsKey("html-border-width")
+                && (style == null || (style.getBackground() == 0 && style.getBorderBottomWidth() == 0));
+    }
+
+    /** Paints the same positioned coordinate space through successive page clips. */
+    private void layoutPositionedFragments(Container box, LayoutState st, double x, double width,
+                                           double height, boolean containing) {
+        double remaining = height, offset = 0;
+        while (remaining > 0.001) {
+            double available = st.cursorY - st.contentBottom();
+            if (available <= 0.001) { st.newPage(); available = st.cursorY - st.contentBottom(); }
+            if (available <= 0.001) break;
+            double part = Math.min(remaining, available);
+            double fragmentTop = st.cursorY;
+            if (containing) st.htmlContainingBlocks.peek()[1] = fragmentTop + offset;
+            st.builder.saveState();
+            st.builder.rectangle(0, fragmentTop - part, st.setup.getPageWidth(), part);
+            st.builder.clip();
+            boolean savedSuppress = st.suppressNewPage;
+            double savedClipTop = st.fragmentClipTop, savedClipBottom = st.fragmentClipBottom;
+            try {
+                st.suppressNewPage = true;
+                st.fragmentClipTop = fragmentTop;
+                st.fragmentClipBottom = fragmentTop - part;
+                st.cursorY = fragmentTop + offset;
+                layoutChildren(box.getChildren(), st, x, width);
+            } finally {
+                st.suppressNewPage = savedSuppress;
+                st.fragmentClipTop = savedClipTop; st.fragmentClipBottom = savedClipBottom;
+                st.builder.restoreState();
+            }
+            st.cursorY = fragmentTop - part;
+            double nextRemaining = remaining - part;
+            if (nextRemaining >= remaining) throw new IllegalArgumentException("HTML box height is too large to fragment");
+            remaining = nextRemaining;
+            offset += part;
+            if (remaining > 0.001) st.newPage();
+        }
+    }
+
+    /** State of a solid HTML border spanning one or more pages. */
+    private static final class HtmlBoxBorder {
+        final double x, width, thickness;
+        final int color;
+        double top;
+        boolean first = true;
+        HtmlBoxBorder(double x, double width, double thickness, int color, double top) {
+            this.x = x; this.width = width; this.thickness = thickness; this.color = color; this.top = top;
+        }
+    }
+
+    /** Per-page paint state for a background on an open HTML container. */
+    private static final class HtmlBoxBackground {
+        final double x, width;
+        final int color;
+        double top;
+        int index;
+        HtmlBoxBackground(double x, double width, int color, double top, int index) {
+            this.x = x; this.width = width; this.color = color; this.top = top; this.index = index;
+        }
+    }
+
+    /** Expands preformatted tabs to the default eight-column tab stops. */
+    private static String expandCodeTabs(String line) {
+        StringBuilder out = new StringBuilder(line.length());
+        int column = 0;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (c == '\t') {
+                int spaces = 8 - column % 8;
+                for (int j = 0; j < spaces; j++) out.append(' ');
+                column += spaces;
+            } else {
+                out.append(c);
+                column++;
+            }
+        }
+        return out.toString();
     }
 
     /** Ensures the heading and at least one following line fit; else new page. */
     private void keepHeadingWithNext(LayoutState st, double headingSize) {
         double need = TextLayoutHelper.getLineHeight(DEFAULT_FONT, headingSize)
                 + TextLayoutHelper.getLineHeight(DEFAULT_FONT, DEFAULT_SIZE);
-        if (!st.suppressNewPage
-                && st.cursorY - need < st.setup.getContentBottom() && !st.pageIsEmpty()) {
+        if (!st.suppressNewPage && !st.singlePage
+                && st.cursorY - need < st.contentBottom() && !st.pageIsEmpty()) {
             debugBreak("heading-keep", st, need);
             st.newPage();
         }
@@ -500,12 +938,15 @@ public final class SdmPdfLayout {
             if (!(in instanceof LinkInline)) {
                 continue;
             }
+            Object anchor = in.getAttributes().get("html-anchor");
+            if (anchor instanceof String) st.htmlAnchors.putIfAbsent((String) anchor,
+                    new double[] {st.pages.getCount(), Math.min(topY, st.contentTop())});
             String href = ((LinkInline) in).getHref();
             if (href == null || href.isEmpty()) {
                 continue;
             }
             // The block may have paginated mid-way; clamp the band to this page.
-            double top = Math.min(topY, st.setup.getContentTop());
+            double top = Math.min(topY, st.contentTop());
             double bottom = Math.min(st.cursorY, top);
             try {
                 org.aspose.pdf.Rectangle rect =
@@ -513,7 +954,10 @@ public final class SdmPdfLayout {
                 org.aspose.pdf.annotations.LinkAnnotation link =
                         new org.aspose.pdf.annotations.LinkAnnotation(st.page, rect);
                 link.setAction(new org.aspose.pdf.GoToURIAction(href));
+                Object title = in.getAttributes().get("html-title");
+                if (title instanceof String) link.setContents((String) title);
                 st.page.getAnnotations().add(link);
+                if (href.startsWith("#")) st.htmlLinks.add(new Object[] {link, href.substring(1)});
             } catch (Exception e) {
                 st.report.recordOpaque("link:" + href + " (" + e.getMessage() + ")");
             }
@@ -545,6 +989,10 @@ public final class SdmPdfLayout {
         int color;
         boolean strike;
         boolean underline;
+        double marginBefore;
+        double relativeX;
+        double relativeY;
+        boolean outOfFlow;
     }
 
     /**
@@ -557,6 +1005,23 @@ public final class SdmPdfLayout {
         java.util.Set<String> sigs = new java.util.HashSet<>();
         collectStyleSignatures(inlines, sigs, false);
         return sigs.size() > 1;
+    }
+
+    private static boolean hasInlinePositioning(List<SdmInline> inlines) {
+        for (SdmInline in : inlines) {
+            if (in.getAttributes().containsKey("html-inline-margin-left")
+                    || in.getAttributes().containsKey("html-inline-relative-left")
+                    || in.getAttributes().containsKey("html-inline-relative-top")
+                    || in.getAttributes().containsKey("html-inline-absolute")
+                    || in.getAttributes().containsKey("html-generated")) return true;
+            if (in instanceof LinkInline && hasInlinePositioning(((LinkInline) in).getChildren())) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasInlineLinks(List<SdmInline> inlines) {
+        for (SdmInline inline : inlines) if (inline instanceof LinkInline) return true;
+        return false;
     }
 
     private static void collectStyleSignatures(List<SdmInline> inlines,
@@ -601,10 +1066,40 @@ public final class SdmPdfLayout {
                         : (link ? LINK_COLOR : blockColor);
                 String font = st.resolveFont(family, bold, italic);
                 boolean strike = s != null && s.isStrikethrough();
+                int start = out.size();
                 tokenize(text, font, size, color, strike, link, out);
+                Object margin = in.getAttributes().get("html-inline-margin-left");
+                if (start < out.size() && margin instanceof Number) {
+                    out.get(start).marginBefore += ((Number) margin).doubleValue();
+                }
+                Object relativeX = in.getAttributes().get("html-inline-relative-left");
+                Object relativeY = in.getAttributes().get("html-inline-relative-top");
+                for (int i = start; i < out.size(); i++) {
+                    StyledTok token = out.get(i);
+                    if (relativeX instanceof Number) token.relativeX += ((Number) relativeX).doubleValue();
+                    if (relativeY instanceof Number) token.relativeY += ((Number) relativeY).doubleValue();
+                    token.outOfFlow = Boolean.TRUE.equals(in.getAttributes().get("html-inline-absolute"));
+                }
             } else if (in instanceof LinkInline) {
+                int start = out.size();
                 buildStyledTokens(((LinkInline) in).getChildren(), st, blockSize,
                         blockColor, out, true);
+                if (start < out.size()) {
+                    Object margin = in.getAttributes().get("html-inline-margin-left");
+                    if (margin instanceof Number) out.get(start).marginBefore += ((Number) margin).doubleValue();
+                    Object relative = in.getAttributes().get("html-inline-relative-left");
+                    if (relative instanceof Number) {
+                        for (int i = start; i < out.size(); i++) {
+                            out.get(i).relativeX += ((Number) relative).doubleValue();
+                        }
+                    }
+                    Object relativeTop = in.getAttributes().get("html-inline-relative-top");
+                    if (relativeTop instanceof Number) {
+                        for (int i = start; i < out.size(); i++) {
+                            out.get(i).relativeY += ((Number) relativeTop).doubleValue();
+                        }
+                    }
+                }
             } else if (in.getType() == org.aspose.pdf.sdm.SdmNodeType.LINE_BREAK) {
                 StyledTok t = new StyledTok();
                 t.hardBreak = true;
@@ -618,7 +1113,9 @@ public final class SdmPdfLayout {
     private static boolean sameStyle(StyledTok a, StyledTok b) {
         return !a.hardBreak && !b.hardBreak
                 && a.font.equals(b.font) && a.size == b.size && a.color == b.color
-                && a.strike == b.strike && a.underline == b.underline;
+                && a.strike == b.strike && a.underline == b.underline
+                && a.relativeX == b.relativeX && a.relativeY == b.relativeY
+                && a.outOfFlow == b.outOfFlow && a.marginBefore == 0;
     }
 
     /** Splits one run's text into alternating word / whitespace tokens. */
@@ -662,7 +1159,7 @@ public final class SdmPdfLayout {
      * paragraphs in the plain flow case (no frame / tabs / exact line rule).
      */
     private void drawStyledInlineBlock(List<SdmInline> inlines, LayoutState st,
-            double x, double width, RunFont blockF, BlockStyle bs) {
+            double x, double width, RunFont blockF, BlockStyle bs, boolean avoidPageBreakInside) {
         List<StyledTok> toks = new ArrayList<>();
         buildStyledTokens(inlines, st, blockF.size,
                 blockF.color != 0 ? blockF.color : 0, toks, false);
@@ -682,22 +1179,34 @@ public final class SdmPdfLayout {
                 avail = width - (lines.isEmpty() ? firstIndent : 0);
                 continue;
             }
-            double w = TextLayoutHelper.measureTextWidth(t.text, t.font, t.size);
-            boolean lineHasWord = cur.stream().anyMatch(k -> !k.space);
-            if (!t.space && lineHasWord && curW + w > avail) {
+            double w = t.outOfFlow ? 0 : t.marginBefore + TextLayoutHelper.measureTextWidth(t.text, t.font, t.size);
+            boolean lineHasWord = cur.stream().anyMatch(k -> !k.space && !k.outOfFlow);
+            if (!t.space && !t.outOfFlow && lineHasWord && curW + w > avail) {
                 lines.add(cur);
                 cur = new ArrayList<>();
                 curW = 0;
                 avail = width;
                 lineHasWord = false;
             }
-            if (t.space && !lineHasWord) {
+            if (t.space && !t.outOfFlow && !lineHasWord) {
                 continue; // drop leading spaces on a line
             }
             cur.add(t);
             curW += w;
         }
         lines.add(cur);
+        if (avoidPageBreakInside) {
+            double totalHeight = 0;
+            String baseFont = st.resolveFont(blockF.family, blockF.bold, blockF.italic);
+            for (List<StyledTok> line : lines) {
+                int end = line.size();
+                while (end > 0 && line.get(end - 1).space) end--;
+                double maxSize = blockF.size;
+                for (int i = 0; i < end; i++) maxSize = Math.max(maxSize, line.get(i).size);
+                totalHeight += TextLayoutHelper.getLineHeight(baseFont, maxSize);
+            }
+            moveAvoidParagraphToNextPage(st, totalHeight);
+        }
         // Draw.
         boolean firstLine = true;
         for (List<StyledTok> line : lines) {
@@ -709,12 +1218,17 @@ public final class SdmPdfLayout {
             double lineWidth = 0, maxSize = blockF.size;
             for (int k = 0; k < end; k++) {
                 StyledTok t = line.get(k);
-                lineWidth += TextLayoutHelper.measureTextWidth(t.text, t.font, t.size);
+                if (!t.outOfFlow) lineWidth += t.marginBefore + TextLayoutHelper.measureTextWidth(t.text, t.font, t.size);
                 maxSize = Math.max(maxSize, t.size);
             }
             double lineHeight = TextLayoutHelper.getLineHeight(
                     st.resolveFont(blockF.family, blockF.bold, blockF.italic), maxSize);
             ensureSpace(st, lineHeight);
+            int background = bs != null ? bs.getBackground() : 0;
+            if (background != 0) {
+                // Each line fragment paints its block background before its text.
+                st.fillRect(x, st.cursorY - lineHeight, width, lineHeight, background);
+            }
             double indent = firstLine ? firstIndent : 0;
             double lx = x + indent;
             if (align == BlockStyle.Align.CENTER) {
@@ -730,6 +1244,7 @@ public final class SdmPdfLayout {
             int k = 0;
             while (k < end) {
                 StyledTok t0 = line.get(k);
+                lx += t0.marginBefore;
                 StringBuilder seg = new StringBuilder(t0.text);
                 int j = k + 1;
                 while (j < end && sameStyle(line.get(j), t0)) {
@@ -738,14 +1253,14 @@ public final class SdmPdfLayout {
                 }
                 String text = seg.toString();
                 double w = TextLayoutHelper.measureTextWidth(text, t0.font, t0.size);
-                st.drawText(text, lx, baseY, t0.font, t0.size, t0.color);
+                st.drawText(text, lx + t0.relativeX, baseY - t0.relativeY, t0.font, t0.size, t0.color);
                 if (t0.strike) {
-                    st.fillRect(lx, baseY + t0.size * 0.28, w, Math.max(0.5, t0.size * 0.06), t0.color);
+                    st.fillRect(lx + t0.relativeX, baseY - t0.relativeY + t0.size * 0.28, w, Math.max(0.5, t0.size * 0.06), t0.color);
                 }
                 if (t0.underline) {
-                    st.fillRect(lx, baseY - t0.size * 0.10, w, Math.max(0.5, t0.size * 0.05), t0.color);
+                    st.fillRect(lx + t0.relativeX, baseY - t0.relativeY - t0.size * 0.10, w, Math.max(0.5, t0.size * 0.05), t0.color);
                 }
-                lx += w;
+                if (!t0.outOfFlow) lx += w;
                 k = j;
             }
             st.cursorY -= lineHeight;
@@ -763,7 +1278,7 @@ public final class SdmPdfLayout {
                                  String family, double size, boolean bold, boolean italic,
                                  int color, BlockStyle bs, double forcedLine, String lineRule) {
         drawInlineBlock(text, st, x, width, family, size, bold, italic, color, bs,
-                forcedLine, lineRule, Integer.MAX_VALUE);
+                forcedLine, lineRule, Integer.MAX_VALUE, false);
     }
 
     /** Wraps text to the content width (REUSE TextLayoutHelper.wrapText) and draws
@@ -777,6 +1292,14 @@ public final class SdmPdfLayout {
                                  String family, double size, boolean bold, boolean italic,
                                  int color, BlockStyle bs, double forcedLine, String lineRule,
                                  int maxLines) {
+        drawInlineBlock(text, st, x, width, family, size, bold, italic, color, bs,
+                forcedLine, lineRule, maxLines, false);
+    }
+
+    private void drawInlineBlock(String text, LayoutState st, double x, double width,
+                                 String family, double size, boolean bold, boolean italic,
+                                 int color, BlockStyle bs, double forcedLine, String lineRule,
+                                 int maxLines, boolean avoidPageBreakInside) {
         String font = st.resolveFont(family, bold, italic);
         double lineHeight = TextLayoutHelper.getLineHeight(font, size);
         double baselineDrop = size;
@@ -836,12 +1359,15 @@ public final class SdmPdfLayout {
         if (maxLines > 0 && lines.size() > maxLines) {
             lines = new ArrayList<>(lines.subList(0, maxLines));
         }
+        // CSS Fragmentation 3 §3.2: avoid an internal page break if the whole
+        // paragraph fits on a fresh page; oversized content must still progress.
+        if (avoidPageBreakInside) moveAvoidParagraphToNextPage(st, lines.size() * lineHeight);
         // Paint the block background (e.g. the green "Portfolio composition"
         // header bar) behind the text when it fits on the current page.
         int blockBg = bs != null ? bs.getBackground() : 0;
         if (((blockBg & 0xFFFFFF) != 0 || (blockBg >>> 24) != 0) && !lines.isEmpty()) {
             double h = lines.size() * lineHeight;
-            if (st.cursorY - h >= st.setup.getContentBottom()) {
+            if (st.cursorY - h >= st.contentBottom()) {
                 st.fillRect(x, st.cursorY - h, width, h, blockBg);
             }
         }
@@ -864,14 +1390,25 @@ public final class SdmPdfLayout {
         }
     }
 
+    /** Moves a whole fitting paragraph once; oversized paragraphs continue to fragment. */
+    private void moveAvoidParagraphToNextPage(LayoutState st, double paragraphHeight) {
+        int nextPage = st.pages.getCount() + 1;
+        double nextPageHeight = st.setup.getContentTop(nextPage) - st.setup.getContentBottom(nextPage);
+        if (!st.measuring && !st.suppressNewPage && !st.singlePage && !st.pageIsEmpty()
+                && paragraphHeight <= nextPageHeight + BREAK_EPSILON
+                && st.cursorY - paragraphHeight < st.contentBottom() - BREAK_EPSILON) st.newPage();
+    }
+
     private void layoutList(ListBlock lb, LayoutState st, double x, double width) {
         int n = lb.getStart() != null ? lb.getStart() : 1;
         for (ListItem li : lb.getItems()) {
             String marker = lb.isOrdered() ? (n + ".") : "•";
             double markerW = 18;
             ensureSpace(st, TextLayoutHelper.getLineHeight(DEFAULT_FONT, DEFAULT_SIZE));
-            st.drawText(marker, x, st.cursorY - DEFAULT_SIZE, st.resolveFont(DEFAULT_FONT, false, false),
-                    DEFAULT_SIZE, 0);
+            if (!Boolean.TRUE.equals(li.getAttributes().get("html-list-marker-none"))) {
+                st.drawText(marker, x, st.cursorY - DEFAULT_SIZE, st.resolveFont(DEFAULT_FONT, false, false),
+                        DEFAULT_SIZE, 0);
+            }
             double savedY = st.cursorY;
             for (SdmBlock c : li.getChildren()) {
                 layoutBlock(c, st, x + markerW, width - markerW, li.getChildren(),
@@ -880,7 +1417,7 @@ public final class SdmPdfLayout {
             if (st.cursorY == savedY) {
                 st.cursorY -= TextLayoutHelper.getLineHeight(DEFAULT_FONT, DEFAULT_SIZE);
             }
-            n++;
+            if (!Boolean.TRUE.equals(li.getAttributes().get("html-list-synthetic"))) n++;
         }
     }
 
@@ -927,8 +1464,9 @@ public final class SdmPdfLayout {
         int[] carry = new int[colCount];
         for (TableRow r : t.getRows()) {
             double rowH = effectiveRowHeight(r, colX, st, cellPad);
-            if (!st.suppressNewPage
-                    && st.cursorY - rowH < st.setup.getContentBottom() - BREAK_EPSILON
+            if (layoutOversizedSingleHtmlCell(t, r, headers, carry, colX, rowH, ruled, cellPad, st)) continue;
+            if (!st.suppressNewPage && !st.singlePage
+                    && st.cursorY - rowH < st.contentBottom() - BREAK_EPSILON
                     && !st.pageIsEmpty()) {
                 debugBreak("table-row", st, rowH);
                 st.newPage();
@@ -940,6 +1478,36 @@ public final class SdmPdfLayout {
             }
             drawRow(r, st, colX, rowH, ruled, ruleColor, cellPad, carry);
         }
+    }
+
+    /** Splits a narrowly defined oversized HTML row containing one block cell. */
+    private boolean layoutOversizedSingleHtmlCell(Table table, TableRow row, List<TableRow> headers,
+                                                   int[] carry, double[] colX, double rowHeight,
+                                                   boolean ruled, double cellPad, LayoutState st) {
+        if (!Boolean.TRUE.equals(table.getAttributes().get("html-table")) || ruled || !headers.isEmpty()
+                || st.measuring || st.suppressNewPage || st.singlePage
+                || row.getKind() != TableRow.Kind.BODY || row.getCells().size() != 1
+                || row.getAttributes().containsKey("min-height-pt")
+                || rowHeight <= st.contentTop() - st.contentBottom() + BREAK_EPSILON) return false;
+        for (int remaining : carry) if (remaining != 0) return false;
+        TableCell cell = row.getCells().get(0);
+        if (cell.getRowSpan() != 1 || cell.getColSpan() < colX.length - 1
+                || cell.getAttributes().containsKey("html-height-pt")
+                || cell.getAttributes().containsKey("html-anchor") || !cellHasBlocks(cell)) return false;
+        double x = colX[0], width = colX[colX.length - 1] - x;
+        if (width <= 2 * cellPad) return false;
+        // A fragmented cell background must be painted on each page before text.
+        Container background = new Container("Div");
+        background.setStyle(cell.getStyle());
+        if (cell.getStyle() != null && cell.getStyle().getBackground() != 0)
+            background.getAttributes().put("html-box-background", Boolean.TRUE);
+        ensureSpace(st, 3);
+        HtmlBoxBackground paint = st.openBoxBackground(background, x, width);
+        st.cursorY -= 3;
+        layoutChildren(cell.getChildren(), st, x + cellPad, width - 2 * cellPad);
+        st.cursorY = Math.max(st.contentBottom(), st.cursorY - 3);
+        st.closeBoxBackground(paint);
+        return true;
     }
 
     /** Content-measured row height raised to the row's explicit minimum
@@ -1195,11 +1763,21 @@ public final class SdmPdfLayout {
         boolean explicitH = r.getAttributes().containsKey("min-height-pt");
         double flatPad = explicitH ? 0 : 2;
         double blockPad = explicitH ? 0 : 6;
-        double max = explicitH ? 4
-                : TextLayoutHelper.getLineHeight(DEFAULT_FONT, DEFAULT_SIZE) + 2;
+        // Measure actual cell fonts: a default 12pt minimum inflates every row
+        // of a compact table even when its authored text is much smaller.
+        double max = explicitH ? 4 : 0;
         int col = 0;
         for (TableCell cell : r.getCells()) {
             double cw = colX[Math.min(colX.length - 1, col + cell.getColSpan())] - colX[Math.min(colX.length - 1, col)];
+            Object declaredHeight = cell.getAttributes().get("html-height-pt");
+            if (declaredHeight instanceof Number) {
+                max = Math.max(max, ((Number) declaredHeight).doubleValue());
+                // An explicitly sized empty HTML cell is a box, not a 12pt text line.
+                if (cell.getChildren().isEmpty()) {
+                    col += cell.getColSpan();
+                    continue;
+                }
+            }
             // A cell carrying block-level structure (a list, nested divs, a
             // sub-table) is laid out with the full block machinery, so its height
             // is MEASURED by running that layout into a throwaway builder — the
@@ -1232,12 +1810,25 @@ public final class SdmPdfLayout {
         List<SdmInline> out = new ArrayList<>();
         for (SdmBlock b : cell.getChildren()) {
             if (b instanceof Paragraph) {
-                out.addAll(((Paragraph) b).getInline());
+                collectCellStyleRuns(((Paragraph) b).getInline(), out);
             } else if (b instanceof Heading) {
-                out.addAll(((Heading) b).getInline());
+                collectCellStyleRuns(((Heading) b).getInline(), out);
             }
         }
         return out;
+    }
+
+    /** Includes styled text nested in links when resolving a cell's base font. */
+    private static void collectCellStyleRuns(List<SdmInline> inlines, List<SdmInline> out) {
+        for (SdmInline inline : inlines) {
+            if (inline instanceof LinkInline) {
+                collectCellStyleRuns(((LinkInline) inline).getChildren(), out);
+            } else if (!(inline instanceof Run) || ((Run) inline).getText() == null
+                    || !((Run) inline).getText().trim().isEmpty()) {
+                // Indentation around a link is not the style of the visible cell text.
+                out.add(inline);
+            }
+        }
     }
 
     private void drawRow(TableRow r, LayoutState st, double[] colX, double rowH,
@@ -1318,9 +1909,11 @@ public final class SdmPdfLayout {
             int color = f.color;
             BlockStyle.Align align = cell.getStyle() != null && cell.getStyle().getAlign() != null
                     ? cell.getStyle().getAlign() : BlockStyle.Align.LEFT;
+            String text = cellText(cell);
             List<String> lines = isNowrap(cell)
-                    ? java.util.Arrays.asList(cellText(cell).split("\n", -1))
-                    : TextLayoutHelper.wrapText(cellText(cell), font, size, cw - 6);
+                    ? java.util.Arrays.asList(text.split("\n", -1))
+                    : TextLayoutHelper.wrapText(text, font, size, cw - 6);
+            CellLinkProjection cellLinks = new CellLinkProjection(cell);
             double ty = top - size - 2;
             for (String line : lines) {
                 double lineWidth = TextLayoutHelper.measureTextWidth(line, font, size);
@@ -1331,11 +1924,97 @@ public final class SdmPdfLayout {
                     default: lx = cx + 3; break;
                 }
                 st.drawText(line, lx, ty, font, size, color);
+                cellLinks.addAnnotations(line, st, lx, ty, font, size);
                 ty -= TextLayoutHelper.getLineHeight(font, size);
             }
             col += span;
         }
         st.cursorY = top - rowH;
+    }
+
+    /** Maps the flattened cell text back to link spans without changing the text layout. */
+    private static final class CellLinkProjection {
+        private final StringBuilder source = new StringBuilder();
+        private final List<CellLinkSpan> links = new ArrayList<>();
+        private int cursor;
+
+        CellLinkProjection(TableCell cell) {
+            for (SdmBlock block : cell.getChildren()) {
+                if (block instanceof Paragraph) {
+                    append(((Paragraph) block).getInline());
+                    source.append(' ');
+                } else if (block instanceof Heading) {
+                    append(((Heading) block).getInline());
+                    source.append(' ');
+                }
+            }
+        }
+
+        private void append(List<SdmInline> inlines) {
+            for (SdmInline inline : inlines) {
+                if (inline instanceof Run) {
+                    String text = ((Run) inline).getText();
+                    if (text != null) source.append(text.replace("\t", "   "));
+                } else if (inline instanceof LinkInline) {
+                    LinkInline link = (LinkInline) inline;
+                    int start = source.length();
+                    append(link.getChildren());
+                    if (source.length() > start && link.getHref() != null && !link.getHref().isEmpty())
+                        links.add(new CellLinkSpan(start, source.length(), link.getHref(),
+                                (String) link.getAttributes().get("html-title")));
+                } else if (inline.getType() == org.aspose.pdf.sdm.SdmNodeType.LINE_BREAK) {
+                    source.append('\n');
+                }
+            }
+        }
+
+        void addAnnotations(String line, LayoutState st, double x, double baseline, String font, double size) {
+            if (links.isEmpty() || st.measuring || st.page == null) return;
+            int[] offsets = new int[line.length()];
+            for (int i = 0; i < line.length(); i++) {
+                char c = line.charAt(i);
+                while (cursor < source.length() && source.charAt(cursor) != c
+                        && Character.isWhitespace(source.charAt(cursor))) cursor++;
+                offsets[i] = cursor < source.length() && source.charAt(cursor) == c ? cursor++ : -1;
+            }
+            for (CellLinkSpan span : links) {
+                int first = -1, last = -1;
+                for (int i = 0; i < offsets.length; i++) {
+                    if (offsets[i] >= span.start && offsets[i] < span.end) {
+                        if (first < 0) first = i;
+                        last = i + 1;
+                    }
+                }
+                if (first < 0) continue;
+                double left = x + TextLayoutHelper.measureTextWidth(line.substring(0, first), font, size);
+                double right = x + TextLayoutHelper.measureTextWidth(line.substring(0, last), font, size);
+                if (right <= left) continue;
+                try {
+                    org.aspose.pdf.Rectangle rect = new org.aspose.pdf.Rectangle(
+                            left, baseline - size * 0.25, right, baseline + size);
+                    org.aspose.pdf.annotations.LinkAnnotation link =
+                            new org.aspose.pdf.annotations.LinkAnnotation(st.page, rect);
+                    link.setAction(new org.aspose.pdf.GoToURIAction(span.href));
+                    if (span.title != null) link.setContents(span.title);
+                    st.page.getAnnotations().add(link);
+                    if (span.href.startsWith("#")) st.htmlLinks.add(new Object[] {link, span.href.substring(1)});
+                } catch (Exception e) {
+                    st.report.recordOpaque("link:" + span.href + " (" + e.getMessage() + ")");
+                }
+            }
+        }
+    }
+
+    /** One link's character range in the flattened cell text. */
+    private static final class CellLinkSpan {
+        final int start, end;
+        final String href, title;
+        CellLinkSpan(int start, int end, String href, String title) {
+            this.start = start;
+            this.end = end;
+            this.href = href;
+            this.title = title;
+        }
     }
 
     /**
@@ -1365,6 +2044,8 @@ public final class SdmPdfLayout {
     // ---- figures -----------------------------------------------------------
 
     private void layoutFigure(Figure fig, LayoutState st, double x, double width) {
+        Object offset = fig.getAttributes().get("html-image-left-offset");
+        if (offset instanceof Number) x += ((Number) offset).doubleValue();
         // A PICTURE shape (legacy .doc Office Art anchor with a blip): painted
         // at its absolute SPA rectangle on the anchor's page, on the BACKGROUND
         // layer (beneath text), without consuming flow space — Word semantics
@@ -1474,6 +2155,15 @@ public final class SdmPdfLayout {
                     }
                     ensureSpace(st, dh);
                     st.drawImage(fig.getImage().getId(), xobj, x, st.cursorY - dh, dw, dh);
+                    Object imageHref = fig.getAttributes().get("html-link-href");
+                    if (!st.measuring && st.page != null && imageHref instanceof String) {
+                        String href = (String) imageHref;
+                        org.aspose.pdf.annotations.LinkAnnotation link = new org.aspose.pdf.annotations.LinkAnnotation(
+                                st.page, new org.aspose.pdf.Rectangle(x, st.cursorY - dh, x + dw, st.cursorY));
+                        link.setAction(new org.aspose.pdf.GoToURIAction(href));
+                        st.page.getAnnotations().add(link);
+                        if (href.startsWith("#")) st.htmlLinks.add(new Object[] {link, href.substring(1)});
+                    }
                     st.cursorY -= dh;
                     placed = true;
                 }
@@ -1483,8 +2173,8 @@ public final class SdmPdfLayout {
             }
         }
         if (!placed) {
-            double boxW = Math.min(width, 200);
-            double boxH = 120;
+            double boxW = Math.min(width, targetW > 0 ? targetW : 200);
+            double boxH = targetH > 0 ? targetH : 120;
             ensureSpace(st, boxH);
             st.drawPlaceholderBox(x, st.cursorY - boxH, boxW, boxH);
             String id = fig.getImage() != null ? fig.getImage().getId()
@@ -1530,13 +2220,15 @@ public final class SdmPdfLayout {
         org.aspose.pdf.Rectangle rect = new org.aspose.pdf.Rectangle(
                 x, st.cursorY - h, x + w, st.cursorY);
         try {
+            if (f.getKind() == org.aspose.pdf.sdm.FormField.Kind.RADIO) {
+                layoutHtmlRadio(f, st, rect);
+                st.drewOnPage = true;
+                st.cursorY -= h;
+                return;
+            }
             org.aspose.pdf.forms.Field field;
             switch (f.getKind()) {
-                case CHECKBOX:
-                case RADIO: {
-                    // A lone HTML radio has no group context here; a checkbox
-                    // widget with the same export value is the closest fillable
-                    // equivalent.
+                case CHECKBOX: {
                     org.aspose.pdf.forms.CheckboxField cb =
                             new org.aspose.pdf.forms.CheckboxField(st.page, rect);
                     if (f.isChecked()) {
@@ -1589,16 +2281,112 @@ public final class SdmPdfLayout {
                     field = tb;
                 }
             }
-            if (f.getName() != null && !f.getName().isEmpty()) {
-                field.setPartialName(f.getName().replace('.', '_'));
+            // PDF's field tree identifies fields by name (ISO 32000-1
+            // 12.7.3.2). HTML controls may be unnamed or share a name, so give
+            // each widget a distinct PDF name before importing the document.
+            String baseName = f.getName() == null || f.getName().isEmpty()
+                    ? "html_field" : f.getName().replace('.', '_');
+            String fieldName = baseName;
+            int suffix = 2;
+            while (st.doc.getForm().hasField(fieldName)) {
+                fieldName = baseName + "_" + suffix++;
             }
+            field.setPartialName(fieldName);
+            if (f.isReadOnly()) field.setFieldFlags(field.getFieldFlags() | 1);
             st.doc.getForm().add(field);
+            st.drewOnPage = true;
+            // ISO 32000-1 §12.5.4: keep the border on the widget, not in the
+            // page stream, so moving or removing the annotation moves it too.
+            if (showHtmlFieldBorders != null) {
+                int borderWidth = showHtmlFieldBorders ? 1 : 0;
+                PdfDictionary borderStyle = new PdfDictionary();
+                borderStyle.set(PdfName.of("W"), org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(borderWidth));
+                field.getPdfDictionary().set(PdfName.of("BS"), borderStyle);
+                org.aspose.pdf.engine.pdfobjects.PdfArray border = new org.aspose.pdf.engine.pdfobjects.PdfArray();
+                border.add(org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(0));
+                border.add(org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(0));
+                border.add(org.aspose.pdf.engine.pdfobjects.PdfInteger.valueOf(borderWidth));
+                field.getPdfDictionary().set(PdfName.of("Border"), border);
+                if (showHtmlFieldBorders) {
+                    field.getCharacteristics().setBorder(org.aspose.pdf.Color.getBlack());
+                    // Empty text widgets don't initially have an AP. Generate
+                    // their own text appearance, not an appearance of another type.
+                    if (field instanceof org.aspose.pdf.forms.TextBoxField
+                            && field.getPdfDictionary().get("AP") == null) {
+                        ((org.aspose.pdf.forms.TextBoxField) field).regenerateAppearance();
+                    }
+                    addHtmlFieldAppearanceBorder(field.getPdfDictionary(), w, h);
+                }
+            }
         } catch (Exception e) {
             // Field creation must never sink the layout — degrade to the box.
             st.drawPlaceholderBox(x, st.cursorY - h, w, h);
             st.report.recordOpaque("form-field:" + f.getKind() + " (" + e.getMessage() + ")");
         }
         st.cursorY -= h;
+    }
+
+    /** Creates a radio group and its individual page widgets (ISO 32000-1 12.7.4.2.3). */
+    private void layoutHtmlRadio(org.aspose.pdf.sdm.FormField f, LayoutState st,
+                                 org.aspose.pdf.Rectangle rect) throws java.io.IOException {
+        String name = f.getName();
+        Object owner = f.getAttributes().get("html-form-owner");
+        String groupKey = (owner instanceof String ? (String) owner : "") + ":" + name;
+        org.aspose.pdf.forms.RadioButtonField group = name == null || name.isEmpty()
+                ? null : st.htmlRadioGroups.get(groupKey);
+        if (group == null) {
+            group = new org.aspose.pdf.forms.RadioButtonField();
+            String base = name == null || name.isEmpty() ? "html_radio" : name.replace('.', '_');
+            String unique = base;
+            int suffix = 2;
+            while (st.doc.getForm().hasField(unique)) unique = base + "_" + suffix++;
+            group.setPartialName(unique);
+            st.doc.getForm().add(group);
+            if (name != null && !name.isEmpty()) st.htmlRadioGroups.put(groupKey, group);
+        }
+        org.aspose.pdf.forms.RadioButtonOptionField option =
+                new org.aspose.pdf.forms.RadioButtonOptionField(st.page, rect);
+        String value = f.getExportValue();
+        option.setOptionName(value == null || value.isEmpty() ? "on" : value);
+        group.add(option);
+        st.page.getAnnotations().add(org.aspose.pdf.annotations.Annotation.fromDictionary(
+                option.getPdfDictionary(), st.page));
+        if (f.isChecked()) group.setSelected(group.getOptions().size() - 1);
+    }
+
+    /** Adds the outline to every existing normal appearance, preserving its content. */
+    private static void addHtmlFieldAppearanceBorder(PdfDictionary field, double width, double height)
+            throws java.io.IOException {
+        org.aspose.pdf.engine.pdfobjects.PdfBase value = field.get("AP");
+        if (value instanceof org.aspose.pdf.engine.pdfobjects.PdfObjectReference)
+            value = ((org.aspose.pdf.engine.pdfobjects.PdfObjectReference) value).dereference();
+        if (!(value instanceof PdfDictionary)) return;
+        value = ((PdfDictionary) value).get("N");
+        if (value instanceof org.aspose.pdf.engine.pdfobjects.PdfObjectReference)
+            value = ((org.aspose.pdf.engine.pdfobjects.PdfObjectReference) value).dereference();
+        if (value instanceof PdfStream) {
+            addHtmlFieldAppearanceBorder((PdfStream) value, width, height);
+        } else if (value instanceof PdfDictionary) {
+            PdfDictionary states = (PdfDictionary) value;
+            for (PdfName key : states.keySet()) {
+                org.aspose.pdf.engine.pdfobjects.PdfBase state = states.get(key);
+                if (state instanceof org.aspose.pdf.engine.pdfobjects.PdfObjectReference)
+                    state = ((org.aspose.pdf.engine.pdfobjects.PdfObjectReference) state).dereference();
+                if (state instanceof PdfStream) addHtmlFieldAppearanceBorder((PdfStream) state, width, height);
+            }
+        }
+    }
+
+    private static void addHtmlFieldAppearanceBorder(PdfStream stream, double width, double height)
+            throws java.io.IOException {
+        String outline = String.format(java.util.Locale.ROOT, "q 0 G 1 w 0.5 0.5 %.4f %.4f re S Q\n",
+                Math.max(0, width - 1), Math.max(0, height - 1));
+        byte[] prefix = outline.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        byte[] original = stream.getDecodedData();
+        byte[] combined = new byte[prefix.length + original.length];
+        System.arraycopy(prefix, 0, combined, 0, prefix.length);
+        System.arraycopy(original, 0, combined, prefix.length, original.length);
+        stream.setDecodedData(combined);
     }
 
     /** Opacity applied to a watermark/backdrop figure ({@code -Dsdm.backdropAlpha} overrides). */
@@ -1692,6 +2480,34 @@ public final class SdmPdfLayout {
         List<SdmBlock> eff = flattenTransparent(children);
         for (int i = 0; i < eff.size(); i++) {
             SdmBlock b = eff.get(i);
+            int rowEnd = fullWidthFloatRowEnd(eff, i);
+            if (rowEnd > i + 1) {
+                if (!st.measuring && !st.suppressNewPage && !st.singlePage
+                        && floatRowExceedsPage(eff, i, rowEnd, st, width)) {
+                    // The existing parallel-float path suppresses page breaks.
+                    // Until floats can fragment across pages, stack oversized
+                    // columns in source order so their content is not clipped.
+                    st.report.recordOpaque("oversized HTML float row: stacked for pagination");
+                    for (int j = i; j < rowEnd; j++) layoutBlock(eff.get(j), st, x, width, eff, j);
+                    i = rowEnd - 1;
+                    continue;
+                }
+                double top = st.cursorY, bottom = top, offset = 0;
+                boolean savedSuppress = st.suppressNewPage;
+                st.suppressNewPage = true;
+                for (int j = i; j < rowEnd; j++) {
+                    SdmBlock item = eff.get(j);
+                    double columnWidth = width * floatWidthPct(item) / 100.0;
+                    st.cursorY = top;
+                    layoutBlock(item, st, x + offset, columnWidth, eff, j);
+                    bottom = Math.min(bottom, st.cursorY);
+                    offset += columnWidth;
+                }
+                st.suppressNewPage = savedSuppress;
+                st.cursorY = bottom;
+                i = rowEnd - 1;
+                continue;
+            }
             String flt = floatOf(b);
             Double wpct = floatWidthPct(b);
             if (flt != null && wpct != null && wpct > 0 && wpct < 100 && i + 1 < eff.size()) {
@@ -1720,6 +2536,57 @@ public final class SdmPdfLayout {
             }
             layoutBlock(b, st, x, width, eff, i);
         }
+    }
+
+    /** Measures a float row without committing content or annotations. */
+    private boolean floatRowExceedsPage(List<SdmBlock> blocks, int start, int end, LayoutState st, double width) {
+        ContentStreamBuilder savedBuilder = st.builder;
+        ContentStreamBuilder savedBackground = st.background;
+        double savedY = st.cursorY, savedFrameY = st.frameCursorY;
+        boolean savedSuppress = st.suppressNewPage, savedMeasuring = st.measuring, savedDrew = st.drewOnPage;
+        boolean savedPending = st.pendingHtmlBreak;
+        String savedFrameKey = st.frameKey;
+        try {
+            st.builder = new ContentStreamBuilder();
+            st.background = new ContentStreamBuilder();
+            st.suppressNewPage = true;
+            st.measuring = true;
+            double pageHeight = st.contentTop() - st.contentBottom();
+            for (int i = start; i < end; i++) {
+                st.cursorY = 100000;
+                double columnWidth = width * floatWidthPct(blocks.get(i)) / 100.0;
+                layoutBlock(blocks.get(i), st, 0, columnWidth, blocks, i);
+                if (100000 - st.cursorY > pageHeight + BREAK_EPSILON) return true;
+            }
+            return false;
+        } finally {
+            st.builder = savedBuilder;
+            st.background = savedBackground;
+            st.cursorY = savedY;
+            st.frameCursorY = savedFrameY;
+            st.frameKey = savedFrameKey;
+            st.suppressNewPage = savedSuppress;
+            st.measuring = savedMeasuring;
+            st.drewOnPage = savedDrew;
+            st.pendingHtmlBreak = savedPending;
+        }
+    }
+
+    /** Finds a consecutive left-float row whose percentages fill its parent. */
+    private static int fullWidthFloatRowEnd(List<SdmBlock> blocks, int start) {
+        double sum = 0;
+        int i = start;
+        for (; i < blocks.size(); i++) {
+            SdmBlock block = blocks.get(i);
+            Double pct = floatWidthPct(block);
+            if (!"left".equalsIgnoreCase(floatOf(block)) || pct == null || pct <= 0) break;
+            sum += pct;
+            if (sum > 100.01) return start;
+            if (sum >= 99.99) return i + 1;
+        }
+        // A trailing group can leave unused horizontal space while still
+        // forming a single row of floats.
+        return i == blocks.size() && i > start + 1 ? i : start;
     }
 
     /** Splices pass-through wrapper containers (no style, no attributes — e.g. a
@@ -1771,13 +2638,13 @@ public final class SdmPdfLayout {
             System.out.println(String.format(java.util.Locale.ROOT,
                     "[SDMBRK] page=%d why=%s cursorY=%.1f need=%.1f bottom=%.1f",
                     st.pages.getCount(), why, st.cursorY, need,
-                    st.setup.getContentBottom()));
+                    st.contentBottom()));
         }
     }
 
     private void ensureSpace(LayoutState st, double height) {
-        if (!st.suppressNewPage
-                && st.cursorY - height < st.setup.getContentBottom() - BREAK_EPSILON
+        if (!st.suppressNewPage && !st.singlePage
+                && st.cursorY - height < st.contentBottom() - BREAK_EPSILON
                 && !st.pageIsEmpty()) {
             debugBreak("ensure-space", st, height);
             st.newPage();
@@ -1798,17 +2665,19 @@ public final class SdmPdfLayout {
             return false;
         }
         int n = cols.size();
-        double gap = 12;
+        Object flexGap = cont.getAttributes().get("html-flex-column-gap-pt");
+        double gap = flexGap instanceof Number ? ((Number) flexGap).doubleValue() : 12;
         double colW = (width - gap * (n - 1)) / n;
         // Explicit column geometry (DOC sprmSDxaColWidth/-Spacing): Word forms
         // use UNEQUAL columns — an even split lands the second column ~90pt
         // off. Trust the authored widths when they fit the content box.
         double[] colXs = new double[n];
         double[] colWs = new double[n];
+        boolean explicit = layoutSimpleGridWidths(cont, x, width, gap, colXs, colWs)
+                || layoutSimpleFlexWidths(cont, x, width, gap, colXs, colWs);
         Object wsAttr = cont.getAttributes().get("column-widths-pt");
         Object gapAttr = cont.getAttributes().get("column-gap-pt");
-        boolean explicit = false;
-        if (wsAttr instanceof double[] && ((double[]) wsAttr).length >= n) {
+        if (!explicit && wsAttr instanceof double[] && ((double[]) wsAttr).length >= n) {
             double[] ws = (double[]) wsAttr;
             double g = gapAttr instanceof Double ? (Double) gapAttr : gap;
             double cx = x;
@@ -1855,6 +2724,123 @@ public final class SdmPdfLayout {
         }
         st.suppressNewPage = prevSuppress;
         st.cursorY = minEndY;
+        return true;
+    }
+
+    /** Render two simple, single-line blocks separated by a forced column break. */
+    private boolean layoutSimpleMulticol(Container cont, LayoutState st, double x, double width) {
+        if (cont.getChildren().size() != 2) return false;
+        Object value = cont.getAttributes().get("html-flex-column-gap-pt");
+        double gap = value instanceof Number ? ((Number) value).doubleValue() : 0;
+        double columnWidth = (width - gap) / 2;
+        if (columnWidth < 60) return false;
+        double lineHeight = 0;
+        for (SdmBlock block : cont.getChildren()) {
+            if (!(block instanceof Container)) return false;
+            List<SdmBlock> children = ((Container) block).getChildren();
+            if (children.size() != 1 || !(children.get(0) instanceof Paragraph)) return false;
+            Paragraph paragraph = (Paragraph) children.get(0);
+            if (paragraph.getInline().size() != 1 || !(paragraph.getInline().get(0) instanceof Run)
+                    || forcedLineOf(paragraph) > 0) return false;
+            String content = inlineText(paragraph.getInline());
+            if (content.indexOf('\n') >= 0 || content.indexOf('\r') >= 0) return false;
+            RunFont font = blockFont(paragraph.getInline());
+            String name = st.resolveFont(font.family, font.bold, font.italic);
+            if (TextLayoutHelper.measureTextWidth(content, name, font.size) > columnWidth) return false;
+            lineHeight = Math.max(lineHeight, TextLayoutHelper.getLineHeight(name, font.size));
+        }
+        // Do not suppress a needed page break: general multicol fragmentation is
+        // not implemented by this single-page path.
+        if (!st.suppressNewPage && !st.singlePage && st.cursorY - lineHeight < st.contentBottom()) return false;
+        return layoutColumns(cont, st, x, width);
+    }
+
+    /** Resolves the supported one-row fixed and fractional grid tracks. */
+    private static boolean layoutSimpleGridWidths(Container cont, double x, double width, double gap,
+                                                   double[] positions, double[] widths) {
+        Object f = cont.getAttributes().get("html-grid-fixed-tracks");
+        Object r = cont.getAttributes().get("html-grid-fr-tracks");
+        if (!(f instanceof double[]) || !(r instanceof double[])) return false;
+        double[] fixed = (double[]) f, fractions = (double[]) r;
+        if (fixed.length != widths.length || fractions.length != widths.length) return false;
+        double available = width - gap * (widths.length - 1), totalFixed = 0, totalFractions = 0;
+        for (int i = 0; i < widths.length; i++) { totalFixed += fixed[i]; totalFractions += fractions[i]; }
+        double fractionalUnit = Math.max(0, available - totalFixed) / Math.max(1, totalFractions);
+        double next = x;
+        for (int i = 0; i < widths.length; i++) {
+            positions[i] = next;
+            widths[i] = fixed[i] + fractions[i] * fractionalUnit;
+            next += widths[i] + gap;
+        }
+        return true;
+    }
+
+    /** Resolves a limited definite-basis flex line without intrinsic sizing. */
+    private static boolean layoutSimpleFlexWidths(Container cont, double x, double width, double gap,
+                                                   double[] positions, double[] widths) {
+        Object b = cont.getAttributes().get("html-flex-bases");
+        Object g = cont.getAttributes().get("html-flex-grow");
+        Object s = cont.getAttributes().get("html-flex-shrink");
+        Object m = cont.getAttributes().get("html-flex-min-zero");
+        if (!(b instanceof double[]) || !(g instanceof double[]) || !(s instanceof double[]) || !(m instanceof boolean[])) return false;
+        double[] bases = (double[]) b, grow = (double[]) g, shrink = (double[]) s;
+        boolean[] minZero = (boolean[]) m;
+        int n = widths.length;
+        if (bases.length != n || grow.length != n || shrink.length != n || minZero.length != n) return false;
+        double available = width - gap * (n - 1), total = 0, factor = 0;
+        for (double base : bases) total += base;
+        double free = available - total;
+        System.arraycopy(bases, 0, widths, 0, n);
+        if (free > 0) {
+            for (double value : grow) factor += value;
+            if (factor > 0) {
+                double distributed = free * Math.min(1, factor);
+                for (int i = 0; i < n; i++) widths[i] += distributed * grow[i] / factor;
+            }
+        } else if (free < 0) {
+            double shrinkSum = 0;
+            for (int i = 0; i < n; i++) {
+                if (shrink[i] > 0 && !minZero[i]) return false;
+                shrinkSum += shrink[i];
+                factor += shrink[i] * bases[i];
+            }
+            if (factor > 0) {
+                double remaining = -free * Math.min(1, shrinkSum);
+                boolean[] frozen = new boolean[n];
+                // CSS Flexbox §9.7: shrink by scaled factors, freezing zero-sized items.
+                for (int pass = 0; pass < n && remaining > 0.000001; pass++) {
+                    double scaled = 0;
+                    for (int i = 0; i < n; i++) if (!frozen[i]) scaled += shrink[i] * bases[i];
+                    if (scaled <= 0) break;
+                    boolean froze = false;
+                    double start = remaining;
+                    for (int i = 0; i < n; i++) {
+                        if (frozen[i]) continue;
+                        double share = start * shrink[i] * bases[i] / scaled;
+                        if (share >= widths[i] && widths[i] > 0) {
+                            remaining -= widths[i]; widths[i] = 0; frozen[i] = true; froze = true;
+                        }
+                    }
+                    if (!froze) {
+                        for (int i = 0; i < n; i++) if (!frozen[i]) widths[i] -= start * shrink[i] * bases[i] / scaled;
+                        remaining = 0;
+                    }
+                }
+            }
+        }
+        int[] visualOrder = new int[n];
+        Object orderAttribute = cont.getAttributes().get("html-flex-order");
+        int[] order = orderAttribute instanceof int[] && ((int[]) orderAttribute).length == n
+                ? (int[]) orderAttribute : new int[n];
+        for (int i = 0; i < n; i++) {
+            int j = i;
+            while (j > 0 && order[visualOrder[j - 1]] > order[i]) {
+                visualOrder[j] = visualOrder[j - 1]; j--;
+            }
+            visualOrder[j] = i;
+        }
+        double next = x;
+        for (int index : visualOrder) { positions[index] = next; next += widths[index] + gap; }
         return true;
     }
 
@@ -2055,6 +3041,7 @@ public final class SdmPdfLayout {
                 case CONTAINER:
                 case TABLE:
                 case FIGURE:
+                case FORM_FIELD:
                 case QUOTE:
                 case CODE_BLOCK:
                     return true;
@@ -2196,7 +3183,26 @@ public final class SdmPdfLayout {
     private static final class LayoutState {
         final Document doc = new Document();
         final org.aspose.pdf.PageCollection pages;
+        final java.util.Map<String, double[]> htmlAnchors = new java.util.LinkedHashMap<>();
+        final java.util.Deque<double[]> htmlContainingBlocks = new java.util.ArrayDeque<>();
+        final java.util.Map<String, org.aspose.pdf.forms.RadioButtonField> htmlRadioGroups = new java.util.LinkedHashMap<>();
+        final java.util.List<Object[]> htmlLinks = new ArrayList<>();
+        void resolveHtmlLinks() {
+            for (Object[] pending : htmlLinks) {
+                String target = (String) pending[1];
+                double[] destination = htmlAnchors.get(target);
+                if (destination == null && (target.isEmpty() || "top".equalsIgnoreCase(target)))
+                    destination = new double[] {1, setup.getPageHeight()};
+                if (destination != null) {
+                    PdfDictionary dict = ((org.aspose.pdf.annotations.LinkAnnotation) pending[0]).getPdfDictionary();
+                    dict.setInt("AsposeHtmlDestinationPage", (int) destination[0]);
+                    dict.setFloat("AsposeHtmlDestinationTop", (float) destination[1]);
+                }
+            }
+        }
         final PageSetup setup;
+        final SdmPdfLayout owner;
+        final List<SdmBlock> fixedBoxes = new ArrayList<>();
         final LayoutReport report = new LayoutReport();
         org.aspose.pdf.sdm.ResourceTable resources;
         Page page;
@@ -2204,11 +3210,21 @@ public final class SdmPdfLayout {
         /** Background layer of the page: painted BENEATH the flow content
          *  (legacy-form shape fills/outlines anchored after their text). */
         ContentStreamBuilder background;
+        Integer htmlCanvasBackground;
+        final List<double[]> boxBackgrounds = new ArrayList<>();
+        final java.util.Deque<HtmlBoxBackground> openBoxBackgrounds = new java.util.ArrayDeque<>();
+        final List<double[]> boxBorders = new ArrayList<>();
+        final java.util.Deque<HtmlBoxBorder> openBoxBorders = new java.util.ArrayDeque<>();
         double cursorY;
+        double fragmentClipTop = Double.POSITIVE_INFINITY;
+        double fragmentClipBottom = Double.NEGATIVE_INFINITY;
         boolean drewOnPage;
+        boolean pendingHtmlBreak;
         /** When set, page breaks are suppressed (used inside a side-by-side
          *  column band, which is laid out as a single-page unit). */
         boolean suppressNewPage;
+        /** HTML single-page flow suppresses pagination but retains regular spacing. */
+        boolean singlePage;
         /** When set, block layout is running only to MEASURE consumed height
          *  (into a throwaway builder) — side effects that create real page
          *  objects (AcroForm fields) must be skipped. */
@@ -2217,8 +3233,9 @@ public final class SdmPdfLayout {
          *  pass; the second render pass supplies the real figure). */
         int totalPages;
 
-        LayoutState(PageSetup setup) {
+        LayoutState(PageSetup setup, SdmPdfLayout owner) {
             this.setup = setup;
+            this.owner = owner;
             try {
                 this.pages = doc.getPages();
             } catch (java.io.IOException e) {
@@ -2230,8 +3247,59 @@ public final class SdmPdfLayout {
             return !drewOnPage;
         }
 
+        double contentTop() { return setup.getContentTop(pages.getCount()); }
+        double contentBottom() { return setup.getContentBottom(pages.getCount()); }
+
+        HtmlBoxBackground openBoxBackground(Container box, double x, double width) {
+            if (measuring || width <= 0 || box.getStyle() == null
+                    || !Boolean.TRUE.equals(box.getAttributes().get("html-box-background"))) return null;
+            HtmlBoxBackground bg = new HtmlBoxBackground(x, width, box.getStyle().getBackground(),
+                    cursorY, boxBackgrounds.size());
+            openBoxBackgrounds.push(bg);
+            return bg;
+        }
+
+        void recordBoxBackground(HtmlBoxBackground bg, double bottom) {
+            double height = bg.top - bottom;
+            if (height > 0) boxBackgrounds.add(Math.min(bg.index, boxBackgrounds.size()),
+                    new double[] {bg.x, bottom, bg.width, height, bg.color});
+        }
+
+        void closeBoxBackground(HtmlBoxBackground bg) {
+            if (bg == null) return;
+            if (openBoxBackgrounds.peek() != bg) throw new IllegalStateException("Unbalanced HTML box background");
+            openBoxBackgrounds.pop();
+            recordBoxBackground(bg, cursorY);
+        }
+
+        HtmlBoxBorder openBoxBorder(Container box, double x, double width) {
+            Object thickness = box.getAttributes().get("html-border-width");
+            Object color = box.getAttributes().get("html-border-color");
+            if (measuring || width <= 0 || !(thickness instanceof Number) || !(color instanceof Number)) return null;
+            HtmlBoxBorder border = new HtmlBoxBorder(x, width, ((Number) thickness).doubleValue(),
+                    ((Number) color).intValue(), cursorY);
+            openBoxBorders.push(border);
+            return border;
+        }
+
+        void recordBoxBorder(HtmlBoxBorder border, double bottom, boolean last) {
+            if (border.top > bottom) boxBorders.add(new double[] {border.x, bottom, border.width,
+                    border.top, border.thickness, border.color, border.first ? 1 : 0, last ? 1 : 0});
+        }
+
+        void closeBoxBorder(HtmlBoxBorder border) {
+            if (border == null) return;
+            if (openBoxBorders.peek() != border) throw new IllegalStateException("Unbalanced HTML box border");
+            openBoxBorders.pop();
+            recordBoxBorder(border, cursorY, true);
+        }
+
         void newPage() {
             frameKey = null; // frame positions are per-page
+            if (page != null) {
+                for (HtmlBoxBackground bg : openBoxBackgrounds) recordBoxBackground(bg, contentBottom());
+                for (HtmlBoxBorder border : openBoxBorders) recordBoxBorder(border, contentBottom(), false);
+            }
             finishPage();
             if (pages.getCount() == 0 || page != null) {
                 page = pages.add();
@@ -2241,7 +3309,21 @@ public final class SdmPdfLayout {
             page.setPageSize(setup.getPageWidth(), setup.getPageHeight());
             builder = new ContentStreamBuilder();
             background = new ContentStreamBuilder();
-            cursorY = setup.getContentTop();
+            if (htmlCanvasBackground != null) {
+                int color = htmlCanvasBackground;
+                background.saveState();
+                background.setRGBFillColor(((color >> 16) & 0xff) / 255.0,
+                        ((color >> 8) & 0xff) / 255.0, (color & 0xff) / 255.0);
+                background.rectangle(setup.getMarginLeft(), contentBottom(), setup.getContentWidth(),
+                        Math.max(0, contentTop() - contentBottom()));
+                background.fill();
+                background.restoreState();
+            }
+            boxBackgrounds.clear();
+            boxBorders.clear();
+            cursorY = contentTop();
+            for (HtmlBoxBorder border : openBoxBorders) { border.top = cursorY; border.first = false; }
+            for (HtmlBoxBackground bg : openBoxBackgrounds) { bg.top = cursorY; bg.index = 0; }
             drewOnPage = false;
             drawPageFurniture();
         }
@@ -2351,12 +3433,39 @@ public final class SdmPdfLayout {
             if (page == null || builder == null) {
                 return;
             }
+            owner.drawFixedBoxes(this);
             byte[] bg = background != null ? background.toByteArray() : new byte[0];
+            ContentStreamBuilder boxes = new ContentStreamBuilder();
+            for (double[] rect : boxBackgrounds) {
+                int color = (int) rect[4];
+                boxes.saveState();
+                boxes.setRGBFillColor(((color >> 16) & 0xFF) / 255.0,
+                        ((color >> 8) & 0xFF) / 255.0, (color & 0xFF) / 255.0);
+                boxes.rectangle(rect[0], rect[1], rect[2], rect[3]);
+                boxes.fill();
+                boxes.restoreState();
+            }
+            for (double[] border : boxBorders) {
+                int color = (int) border[5];
+                boxes.saveState();
+                boxes.setRGBStrokeColor(((color >> 16) & 0xFF) / 255.0,
+                        ((color >> 8) & 0xFF) / 255.0, (color & 0xFF) / 255.0);
+                boxes.setLineWidth(border[4]);
+                boxes.moveTo(border[0], border[1]); boxes.lineTo(border[0], border[3]);
+                boxes.moveTo(border[0] + border[2], border[1]); boxes.lineTo(border[0] + border[2], border[3]);
+                if (border[6] != 0) { boxes.moveTo(border[0], border[3]); boxes.lineTo(border[0] + border[2], border[3]); }
+                if (border[7] != 0) { boxes.moveTo(border[0], border[1]); boxes.lineTo(border[0] + border[2], border[1]); }
+                boxes.stroke();
+                boxes.restoreState();
+            }
+            byte[] boxBytes = boxes.toByteArray();
             byte[] main = builder.toByteArray();
-            byte[] bytes = new byte[bg.length + 1 + main.length];
+            byte[] bytes = new byte[bg.length + boxBytes.length + 2 + main.length];
             System.arraycopy(bg, 0, bytes, 0, bg.length);
             bytes[bg.length] = (byte) 0x0A;
-            System.arraycopy(main, 0, bytes, bg.length + 1, main.length);
+            System.arraycopy(boxBytes, 0, bytes, bg.length + 1, boxBytes.length);
+            bytes[bg.length + boxBytes.length + 1] = (byte) 0x0A;
+            System.arraycopy(main, 0, bytes, bg.length + boxBytes.length + 2, main.length);
             PdfStream contentStream = new PdfStream();
             contentStream.setDecodedData(bytes);
             PdfDictionary pageDict = page.getPdfDictionary();
@@ -2404,6 +3513,10 @@ public final class SdmPdfLayout {
 
         /** Resolves an SDM family + style to a Base-14 name, recording substitutions. */
         String resolveFont(String family, boolean bold, boolean italic) {
+            if (!bold && !italic && family != null && resources != null
+                    && resources.get("css-font:" + family.toLowerCase(java.util.Locale.ROOT)) != null) {
+                return "css-font:" + family.toLowerCase(java.util.Locale.ROOT);
+            }
             CssContext c = new CssContext();
             if (family != null && !family.isEmpty()) {
                 c.setFontFamily(family);
@@ -2440,9 +3553,14 @@ public final class SdmPdfLayout {
             if (text == null || text.isEmpty()) {
                 return;
             }
-            String res = needsUnicodeFont(text) ? registerUnicodeFont(text) : null;
+            // PDF clipping hides marks, but text extractors can still read them.
+            // Omit lines safely outside this fragment instead of duplicating text
+            // on every page. Keep a font-size margin for ascenders/descenders.
+            if (baselineY - size > fragmentClipTop || baselineY + size < fragmentClipBottom) return;
+            String res = font.startsWith("css-font:") ? registerCssFont(font, text) : null;
+            if (res == null && needsUnicodeFont(text)) res = registerUnicodeFont(text);
             if (res == null) {
-                res = builder.registerFont(font);
+                res = builder.registerFont(font.startsWith("css-font:") ? DEFAULT_FONT : font);
             }
             builder.beginText();
             // ALWAYS set the fill colour (black when color==0). The fill colour is
@@ -2456,6 +3574,38 @@ public final class SdmPdfLayout {
             builder.showText(text);
             builder.endText();
             drewOnPage = true;
+        }
+
+        private String registerCssFont(String key, String text) {
+            // ISO 32000-1 §9.7: embed a Type 0 face and encode glyph IDs as CIDs.
+            org.aspose.pdf.sdm.Resource resource = resources != null ? resources.get(key) : null;
+            if (resource == null || resource.getBytes() == null) return null;
+            if (!unicodeFonts.containsKey(key)) {
+                org.aspose.pdf.engine.font.ttf.Type0FontBuilder.Result built = null;
+                try {
+                    Object family = resource.getMeta().get("css-family");
+                    String name = family instanceof String ? (String) family : "CssFont";
+                    name = name.replaceAll("[^A-Za-z0-9_-]", "");
+                    if (name.isEmpty()) name = "CssFont";
+                    built = org.aspose.pdf.engine.font.ttf.Type0FontBuilder.buildLatin(name, resource.getBytes());
+                    unicodeTtf.put(key, resource.getBytes());
+                } catch (java.io.IOException | RuntimeException ignored) {
+                    // Unsupported or malformed font: fall back to a standard face.
+                }
+                unicodeFonts.put(key, built);
+            }
+            org.aspose.pdf.engine.font.ttf.Type0FontBuilder.Result font = unicodeFonts.get(key);
+            if (font == null) return null;
+            java.util.Set<Integer> gids = unicodeGids.computeIfAbsent(key, k -> new java.util.HashSet<>());
+            java.util.Map<Integer, Integer> mapping = unicodeGidCp.computeIfAbsent(key, k -> new java.util.HashMap<>());
+            gids.add(0);
+            for (int i = 0; i < text.length();) {
+                int cp = text.codePointAt(i), gid = font.reader.getGlyphId(cp);
+                gids.add(gid);
+                mapping.putIfAbsent(gid, cp);
+                i += Character.charCount(cp);
+            }
+            return builder.registerEmbeddedFont(key, font.type0Font, font.reader);
         }
 
         /** True when the line contains codepoints WinAnsi cannot encode (CJK,

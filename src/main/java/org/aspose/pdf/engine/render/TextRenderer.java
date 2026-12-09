@@ -231,7 +231,7 @@ public class TextRenderer {
         // characters, and renders ".notdef" boxes for subset programs whose cmap
         // java.awt mishandles.
         int[] cffSimpleGid = cffSimpleCodeToGidFor(pdfFont, jdkFont);
-        if (canDrawAsSingleRun(state, text, rawBytes)
+        if ((pdfFont == null || !pdfFont.isComposite()) && canDrawAsSingleRun(state, text, rawBytes)
                 && codeKeyedReaderFor(pdfFont, jdkFont) == null
                 && compositeGidFontFor(pdfFont, jdkFont) == null
                 && compositeCffCidToGidFor(pdfFont, jdkFont) == null
@@ -258,7 +258,6 @@ public class TextRenderer {
         // Composite fonts (Type0 / Identity-H) encode each glyph as 2 bytes;
         // simple Type1/TrueType fonts use 1 byte. Walk rawBytes in that
         // stride so widths and advances line up with the decoded text.
-        int cidLen = (pdfFont != null && pdfFont.isComposite()) ? 2 : 1;
         org.aspose.pdf.engine.font.ttf.TrueTypeReader ckReader =
                 codeKeyedReaderFor(pdfFont, jdkFont);
         org.aspose.pdf.engine.font.CIDFont gidFont = compositeGidFontFor(pdfFont, jdkFont);
@@ -266,7 +265,11 @@ public class TextRenderer {
         int[] cidCffGid = compositeCffCidToGidFor(pdfFont, jdkFont);
 
         int textIdx = 0;
-        for (int i = 0; i + cidLen <= rawBytes.length; i += cidLen) {
+        for (int i = 0; i < rawBytes.length;) {
+            int cidLen = pdfFont instanceof org.aspose.pdf.engine.font.Type0Font
+                    ? ((org.aspose.pdf.engine.font.Type0Font) pdfFont).getCharacterCodeLength(rawBytes, i)
+                    : (pdfFont != null && pdfFont.isComposite() ? 2 : 1);
+            if (i + cidLen > rawBytes.length) break;
             int charCode = (cidLen == 2)
                     ? (((rawBytes[i] & 0xFF) << 8) | (rawBytes[i + 1] & 0xFF))
                     : (rawBytes[i] & 0xFF);
@@ -387,6 +390,7 @@ public class TextRenderer {
                 advance += wordSpacing * hScale;
             }
             advanceTextMatrix(state, advance);
+            i += cidLen;
         }
     }
 

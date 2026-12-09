@@ -93,6 +93,8 @@ public class TextSearchOptions {
 
     /**
      * Sets the search area rectangle. Only text within this area will be matched.
+     * On a rotated page the rectangle uses displayed coordinates relative to
+     * the crop box; extracted fragment rectangles remain in PDF user space.
      *
      * @param rect the rectangle filter, or null for whole page
      */
@@ -200,7 +202,8 @@ public class TextSearchOptions {
     }
 
     /**
-     * Sets rectangles that should be excluded from search.
+     * Sets rectangles that should be excluded from search. On a rotated page
+     * these use displayed coordinates relative to the crop box.
      *
      * @param excludeRectangles rectangles to exclude, or {@code null}
      */

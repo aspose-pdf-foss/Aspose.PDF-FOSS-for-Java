@@ -29,6 +29,7 @@ public class FormEditor {
     /** Output file supplied via {@link #FormEditor(String, String)}; {@link #save()}
      *  writes the modified document here. */
     private String pendingOutputFile;
+    private OutputStream pendingOutputStream;
     /** Visual-style facade applied to fields created via
      *  {@link #addField(FieldType, String, String, int, double, double, double, double)}. */
     private FormFieldFacade facade;
@@ -59,6 +60,16 @@ public class FormEditor {
     public FormEditor(String inputFile, String outputFile) {
         bindPdf(inputFile);
         this.pendingOutputFile = outputFile;
+    }
+
+    /** Creates an editor reading and writing caller-owned streams.
+     * @param inputStream source PDF
+     * @param outputStream destination for {@link #save()} */
+    public FormEditor(InputStream inputStream, OutputStream outputStream) {
+        if (inputStream == null || outputStream == null)
+            throw new IllegalArgumentException("Input and output streams must not be null");
+        if (!bindPdf(inputStream)) throw new IllegalArgumentException("Unable to read input PDF");
+        this.pendingOutputStream = outputStream;
     }
 
     /**
@@ -344,6 +355,16 @@ public class FormEditor {
     }
 
     /**
+     * Copies a field onto the page with the same number as in the source.
+     * @param sourceFile path to the source PDF
+     * @param fieldName fully qualified name of the field
+     * @return {@code true} if the field was copied
+     */
+    public boolean copyOuterField(String sourceFile, String fieldName) {
+        return copyOuterField(sourceFile, fieldName, -1);
+    }
+
+    /**
      * Copies a named field from {@code sourceFile} into the bound document
      * onto {@code pageNumber}. Mirrors C# {@code FormEditor.CopyOuterField}.
      * <p>
@@ -358,7 +379,7 @@ public class FormEditor {
      *
      * @param sourceFile path to the source PDF that holds the field
      * @param fieldName  partial-name of the field to copy
-     * @param pageNumber 1-based page in the bound document where the widget should appear
+     * @param pageNumber 1-based target page, or -1 for the source field's page
      * @return {@code true} if the field was found and copied
      */
     public boolean copyOuterField(String sourceFile, String fieldName, int pageNumber) {
@@ -372,6 +393,16 @@ public class FormEditor {
                     findFieldDictByName(srcDoc, fieldName);
             if (srcFieldDict == null) {
                 LOG.warning("copyOuterField: source field '" + fieldName + "' not found in " + sourceFile);
+                return false;
+            }
+            if (pageNumber == -1) {
+                org.aspose.pdf.forms.Form sourceForm = srcDoc.getForm();
+                org.aspose.pdf.forms.Field sourceField = sourceForm != null ? sourceForm.get(fieldName) : null;
+                pageNumber = sourceField != null ? sourceField.getPageIndex() : 0;
+            }
+            org.aspose.pdf.PageCollection pages = document.getPages();
+            if (pageNumber < 1 || pageNumber > pages.getCount()) {
+                LOG.warning("copyOuterField: pageNumber " + pageNumber + " out of range");
                 return false;
             }
             // Deep-clone the field/annotation through the registry that
@@ -392,11 +423,6 @@ public class FormEditor {
                         org.aspose.pdf.engine.pdfobjects.PdfName.of("Widget"));
             }
 
-            org.aspose.pdf.PageCollection pages = document.getPages();
-            if (pageNumber < 1 || pageNumber > pages.getCount()) {
-                LOG.warning("copyOuterField: pageNumber " + pageNumber + " out of range");
-                return false;
-            }
             org.aspose.pdf.Page targetPage = pages.get(pageNumber);
 
             // Register the cloned dict as an indirect object so /Annots can
@@ -1052,6 +1078,7 @@ public class FormEditor {
      * @throws IllegalStateException if the editor was not bound with an output path
      */
     public boolean save() {
+        if (pendingOutputStream != null) return save(pendingOutputStream);
         if (pendingOutputFile == null) {
             throw new IllegalStateException(
                     "save() requires an output path; call FormEditor(in, out) or save(out)");

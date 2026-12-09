@@ -41,6 +41,7 @@ import org.aspose.pdf.operators.SetColorSpaceStroke;
 import org.aspose.pdf.operators.ShFill;
 import org.aspose.pdf.tagged.TaggedContent;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.File;
@@ -78,7 +79,8 @@ public class Document implements Closeable {
 
     private static final Logger LOG = Logger.getLogger(Document.class.getName());
 
-    private final PDFParser parser;
+    /** Current parser backing the document; replaced after an in-place commit. */
+    private PDFParser parser;
     private PageCollection pages;
     private DocumentInfo info;
     private OutlineCollection outlines;
@@ -99,6 +101,9 @@ public class Document implements Closeable {
     // Imported-from-other-document objects keyed by fresh target-document keys.
     // Merged into the object set at save time. See DocumentPageImporter.
     private final Map<PdfObjectKey, PdfBase> pendingImports = new LinkedHashMap<>();
+    // Fresh blank page dictionaries can be appended as indirect objects in an
+    // incremental revision; other imported object graphs still need a rewrite.
+    private final Set<PdfObjectKey> pendingPageTreeKeys = new LinkedHashSet<>();
     private NamedDestinations namedDestinations;
     private TaggedContent taggedContent;
     private PageInfo pageInfo;
@@ -116,6 +121,8 @@ public class Document implements Closeable {
     private boolean optimizeUseObjectStreams;
     private boolean optimizeSize;
     private boolean fullRewriteRequested;
+    /** Destructive operations such as secure redaction require history-free output. */
+    private boolean secureRewriteRequested;
     /** Set by flushDirtyPages() when a page's /Contents was edited this save. */
     private boolean editedPageContentsThisSave;
 
@@ -639,7 +646,7 @@ public class Document implements Closeable {
         // embedded in the HTML rather than the default. Explicit options win.
         boolean callerGeometry = options != null;
         if (options == null) options = new HtmlLoadOptions();
-        if (forceSdm || options.isUseSdmPipeline()) {
+        if (forceSdm || options.isUseSdmPipeline() || options.isRenderToSinglePage()) {
             java.nio.file.Path path = java.nio.file.Paths.get(filePath);
             byte[] bytes = java.nio.file.Files.readAllBytes(path);
             // Default the base path to the file's own directory so relative
@@ -671,7 +678,7 @@ public class Document implements Closeable {
         // page size embedded in the HTML; explicit options fix the geometry.
         boolean callerGeometry = options != null;
         if (options == null) options = new HtmlLoadOptions();
-        if (forceSdm || options.isUseSdmPipeline()) {
+        if (forceSdm || options.isUseSdmPipeline() || options.isRenderToSinglePage()) {
             byte[] bytes = readAllBytes(stream);
             adoptSdmPages(renderHtmlViaSdm(decodeHtml(bytes, options), options, callerGeometry));
             return;
@@ -696,9 +703,14 @@ public class Document implements Closeable {
         org.aspose.pdf.sdm.html.HtmlReadOptions ro = new org.aspose.pdf.sdm.html.HtmlReadOptions();
         ro.setBaseUri(baseUri);
         ro.setAllowNetwork(options != null && options.isAllowNetworkResources());
+        if (options != null) ro.setResourceLoader(options.getCustomLoaderOfExternalResources());
+        ro.setCollectPageRules(options != null && options.isPriorityCssPageRule());
+        if (options != null) ro.setMediaType(options.getHtmlMediaType());
+        org.aspose.pdf.sdm.layout.PageSetup initialSetup = pageSetupFrom(options);
+        ro.setMediaSize(initialSetup.getPageWidth(), initialSetup.getPageHeight());
         org.aspose.pdf.sdm.SdmDocument sdm =
                 new org.aspose.pdf.sdm.html.HtmlSdmReader().read(html, baseUri, ro);
-        org.aspose.pdf.sdm.layout.PageSetup setup = pageSetupFrom(options);
+        org.aspose.pdf.sdm.layout.PageSetup setup = initialSetup;
         // When the caller did not fix a page geometry, honour the source page size
         // the writer recorded (PDF->HTML->PDF), so a wide/landscape original is not
         // reflowed into portrait (which explodes page counts and clips text).
@@ -717,9 +729,76 @@ public class Document implements Closeable {
             setup.setFixedSize(true);
             applySdmPageSize(setup, sdm);
         }
-        org.aspose.pdf.sdm.layout.SdmPdfLayout.Result result =
-                new org.aspose.pdf.sdm.layout.SdmPdfLayout().render(sdm, setup);
+        if (options != null && options.isPriorityCssPageRule()) {
+            applyCssPageRules(setup, sdm.getMetadata().getCustom());
+        }
+        org.aspose.pdf.sdm.layout.SdmPdfLayout layout = new org.aspose.pdf.sdm.layout.SdmPdfLayout();
+        layout.setShowHtmlFieldBorders(options != null && options.isShowFieldsBorders());
+        org.aspose.pdf.sdm.layout.SdmPdfLayout.Result result = options != null && options.isRenderToSinglePage()
+                ? layout.renderSinglePage(sdm, setup) : layout.render(sdm, setup);
         return result.getDocument();
+    }
+
+    /** Applies supported CSS paged-media size and margins after caller PageInfo. */
+    private static void applyCssPageRules(org.aspose.pdf.sdm.layout.PageSetup setup,
+                                          java.util.Map<String, String> values) {
+        String size = values.get("css-page-size");
+        if (size != null) {
+            String[] parts = size.trim().toLowerCase(java.util.Locale.ROOT).split("\\s+");
+            double w = Double.NaN, h = Double.NaN;
+            if (parts.length > 0) {
+                switch (parts[0]) {
+                    case "a3": w = 297 * 72.0 / 25.4; h = 420 * 72.0 / 25.4; break;
+                    case "a4": w = 210 * 72.0 / 25.4; h = 297 * 72.0 / 25.4; break;
+                    case "a5": w = 148 * 72.0 / 25.4; h = 210 * 72.0 / 25.4; break;
+                    case "letter": w = 612; h = 792; break;
+                    case "legal": w = 612; h = 1008; break;
+                    default:
+                        // CSS Paged Media: a single length sets both page dimensions.
+                        if (parts.length == 1) { w = cssPageLength(parts[0]); h = w; }
+                        if (parts.length == 2) { w = cssPageLength(parts[0]); h = cssPageLength(parts[1]); }
+                }
+                if (parts.length == 2 && "landscape".equals(parts[1]) && w < h) { double t = w; w = h; h = t; }
+                if (parts.length == 2 && "portrait".equals(parts[1]) && w > h) { double t = w; w = h; h = t; }
+            }
+            if (Double.isFinite(w) && Double.isFinite(h) && w > 0 && h > 0 && w <= 14400 && h <= 14400) {
+                setup.setPageWidth(w); setup.setPageHeight(h); setup.setFixedSize(true);
+            }
+        }
+        double value = cssPageLength(values.get("css-page-margin-top"));
+        if (Double.isFinite(value) && value >= 0) setup.setMarginTop(value);
+        value = cssPageLength(values.get("css-page-margin-right"));
+        if (Double.isFinite(value) && value >= 0) setup.setMarginRight(value);
+        value = cssPageLength(values.get("css-page-margin-bottom"));
+        if (Double.isFinite(value) && value >= 0) setup.setMarginBottom(value);
+        value = cssPageLength(values.get("css-page-margin-left"));
+        if (Double.isFinite(value) && value >= 0) setup.setMarginLeft(value);
+        value = cssPageLength(values.get("css-page-first-margin-top"));
+        if (Double.isFinite(value) && value >= 0) setup.setFirstPageMarginTop(value);
+        value = cssPageLength(values.get("css-page-first-margin-bottom"));
+        if (Double.isFinite(value) && value >= 0) setup.setFirstPageMarginBottom(value);
+    }
+
+    /** CSS absolute lengths use 96 CSS pixels and 72 PDF points per inch. */
+    private static double cssPageLength(String value) {
+        if (value == null) return Double.NaN;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                "^([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+))(pt|px|mm|cm|in|pc)?$",
+                java.util.regex.Pattern.CASE_INSENSITIVE).matcher(value.trim());
+        if (!m.matches()) return Double.NaN;
+        try {
+            double n = Double.parseDouble(m.group(1)); String unit = m.group(2);
+            if (unit == null) return n == 0 ? 0 : Double.NaN;
+            switch (unit.toLowerCase(java.util.Locale.ROOT)) {
+                case "pt": return n;
+                case "px": return n * 0.75;
+                case "mm": return n * 72.0 / 25.4;
+                case "cm": return n * 72.0 / 2.54;
+                case "in": return n * 72.0;
+                case "pc": return n * 12.0;
+                default: return Double.NaN;
+            }
+        } catch (NumberFormatException ex) { return Double.NaN; }
     }
 
     /** Overrides the page setup with the source page size recorded in the SDM
@@ -793,7 +872,7 @@ public class Document implements Closeable {
         return setup;
     }
 
-    /** Decodes HTML bytes using {@code options.getInputEncoding()} (UTF-8 default). */
+    /** Decodes HTML bytes using the explicit encoding, or a BOM, or UTF-8. */
     private static String decodeHtml(byte[] bytes, HtmlLoadOptions options) {
         java.nio.charset.Charset cs = StandardCharsets.UTF_8;
         String enc = options != null ? options.getInputEncoding() : null;
@@ -803,8 +882,14 @@ public class Document implements Closeable {
             } catch (RuntimeException ignore) {
                 // Unknown encoding name → fall back to UTF-8.
             }
+        } else if (bytes.length >= 2 && (bytes[0] & 0xff) == 0xff && (bytes[1] & 0xff) == 0xfe) {
+            cs = StandardCharsets.UTF_16LE;
+        } else if (bytes.length >= 2 && (bytes[0] & 0xff) == 0xfe && (bytes[1] & 0xff) == 0xff) {
+            cs = StandardCharsets.UTF_16BE;
         }
-        return new String(bytes, cs);
+        String html = new String(bytes, cs);
+        // A BOM is an encoding signature, not part of the HTML text content.
+        return html.startsWith("\ufeff") ? html.substring(1) : html;
     }
 
     /**
@@ -834,6 +919,30 @@ public class Document implements Closeable {
         Document parsed = new Document(new java.io.ByteArrayInputStream(bos.toByteArray()));
         try {
             this.getPages().add(parsed.getPages());
+            repairHtmlRadioGroups(parsed);
+            // The page importer intentionally discards cross-document destinations.
+            // HTML layout records internal target page numbers temporarily so they
+            // can be rebound to the actual pages in this document after import.
+            for (int i = 1; i <= getPages().getCount(); i++) {
+                org.aspose.pdf.annotations.AnnotationCollection annots = getPages().get(i).getAnnotations();
+                for (int j = 1; j <= annots.size(); j++) {
+                    org.aspose.pdf.annotations.Annotation annotation = annots.get(j);
+                    PdfDictionary dict = annotation.getPdfDictionary();
+                    int target = dict.getInt("AsposeHtmlDestinationPage", 0);
+                    double targetTop = dict.getFloat("AsposeHtmlDestinationTop", Float.NaN);
+                    dict.remove(PdfName.of("AsposeHtmlDestinationPage"));
+                    dict.remove(PdfName.of("AsposeHtmlDestinationTop"));
+                    if (annotation instanceof org.aspose.pdf.annotations.LinkAnnotation
+                            && target > 0 && target <= getPages().getCount()) {
+                        Page destination = getPages().get(target);
+                        GoToAction action = new GoToAction(new XYZExplicitDestination(
+                                destination, Double.NaN, targetTop, 0));
+                        PdfArray arr = action.getPdfDictionary().getArray("D");
+                        arr.set(0, getOrAssignPageReference(destination));
+                        ((org.aspose.pdf.annotations.LinkAnnotation) annotation).setAction(action);
+                    }
+                }
+            }
         } finally {
             try {
                 parsed.close();
@@ -841,6 +950,51 @@ public class Document implements Closeable {
                 LOG.fine(() -> "Failed to close reopened SDM document: " + e.getMessage());
             }
         }
+    }
+
+    /** Reconnect imported radio fields to their actual page widgets. */
+    private void repairHtmlRadioGroups(Document source) throws IOException {
+        for (org.aspose.pdf.forms.Field original : source.getForm().getFields()) {
+            if (!(original instanceof org.aspose.pdf.forms.RadioButtonField)) continue;
+            org.aspose.pdf.forms.Field imported = getForm().get(original.getFullName());
+            if (!(imported instanceof org.aspose.pdf.forms.RadioButtonField)) continue;
+            PdfDictionary originalDict = original.getPdfDictionary();
+            PdfDictionary importedDict = imported.getPdfDictionary();
+            PdfArray widgets = new PdfArray();
+            for (int pageNumber = 1; pageNumber <= source.getPages().getCount(); pageNumber++) {
+                org.aspose.pdf.annotations.AnnotationCollection sourceAnnots =
+                        source.getPages().get(pageNumber).getAnnotations();
+                org.aspose.pdf.annotations.AnnotationCollection targetAnnots =
+                        getPages().get(pageNumber).getAnnotations();
+                for (int i = 1; i <= sourceAnnots.size(); i++) {
+                    PdfBase parent = sourceAnnots.get(i).getPdfDictionary().get(PdfName.of("Parent"));
+                    if (parent instanceof PdfObjectReference) parent = ((PdfObjectReference) parent).dereference();
+                    if (parent == originalDict) {
+                        PdfDictionary widget = targetAnnots.get(i).getPdfDictionary();
+                        widget.set(PdfName.of("Parent"), referenceImportedDictionary(importedDict));
+                        widgets.add(referenceImportedDictionary(widget));
+                    }
+                }
+            }
+            if (widgets.size() > 0) {
+                importedDict.set(PdfName.of("Kids"), widgets);
+                // PageCollection's generic field copy adds the group itself as
+                // an annotation, although only its /Kids are page widgets.
+                for (int pageNumber = 1; pageNumber <= getPages().getCount(); pageNumber++) {
+                    org.aspose.pdf.annotations.AnnotationCollection annotations =
+                            getPages().get(pageNumber).getAnnotations();
+                    for (int i = annotations.size(); i >= 1; i--) {
+                        if (annotations.get(i).getPdfDictionary() == importedDict) annotations.delete(i);
+                    }
+                }
+            }
+        }
+    }
+
+    private PdfObjectReference referenceImportedDictionary(PdfDictionary dict) {
+        PdfObjectKey key = dict.getObjectKey();
+        return key == null ? registerImportedObject(dict)
+                : new PdfObjectReference(key, k -> pendingImports.get(k));
     }
 
     private void adoptConvertedPages(Document converted) throws IOException {
@@ -1168,6 +1322,35 @@ public class Document implements Closeable {
         return new DocumentActions(getCatalog(), this);
     }
 
+    /** Returns the action or destination executed when the document is opened.
+     * @return the open action or destination, or null when absent
+     * @throws IOException if the catalog or destination cannot be read
+     */
+    public IAppointment getOpenAction() throws IOException {
+        PdfBase value = getCatalog().get("OpenAction");
+        if (value instanceof PdfObjectReference) value = ((PdfObjectReference) value).dereference();
+        // ISO 32000-1, Table 28: /OpenAction may be an action dictionary or a destination.
+        if (value instanceof PdfDictionary) return PdfAction.fromDictionary((PdfDictionary) value, this);
+        if (value instanceof PdfArray) return ExplicitDestination.fromPdfArray((PdfArray) value, this);
+        if (value instanceof PdfString) return new NamedDestination(this, ((PdfString) value).getString());
+        if (value instanceof PdfName) return new NamedDestination(this, ((PdfName) value).getName());
+        return null;
+    }
+
+    /** Sets the action or destination executed when the document is opened.
+     * @param action action or destination, or null to remove it
+     * @throws IOException if the catalog cannot be read
+     */
+    public void setOpenAction(IAppointment action) throws IOException {
+        PdfBase value;
+        if (action == null) value = null;
+        else if (action instanceof PdfAction) value = ((PdfAction) action).getPdfDictionary();
+        else if (action instanceof ExplicitDestination) value = ((ExplicitDestination) action).toPdfArray();
+        else if (action instanceof NamedDestination) value = ((NamedDestination) action).toCos();
+        else throw new IllegalArgumentException("Unsupported open action type: " + action.getClass().getName());
+        getCatalog().set("OpenAction", value);
+    }
+
     /**
      * Returns the trailer dictionary.
      *
@@ -1280,7 +1463,20 @@ public class Document implements Closeable {
      */
     public Collection getCollection() {
         if (collection == null) {
-            setCollection(new Collection());
+            try {
+                PdfBase existing = getCatalog().get("Collection");
+                if (existing instanceof PdfObjectReference) {
+                    existing = ((PdfObjectReference) existing).dereference();
+                }
+                if (existing instanceof PdfDictionary) {
+                    collection = new Collection();
+                    collection.bind(this);
+                } else {
+                    setCollection(new Collection());
+                }
+            } catch (IOException e) {
+                throw new IllegalStateException("Cannot access document collection", e);
+            }
         }
         return collection;
     }
@@ -1390,13 +1586,36 @@ public class Document implements Closeable {
                     viewerPreferences = new ViewerPreferences(vpDict);
                 }
             } else {
-                viewerPreferences = new ViewerPreferences(null);
+                PdfDictionary catalog = getCatalog();
+                PdfDictionary vpDict = catalog.getDictionary("ViewerPreferences");
+                if (vpDict == null) {
+                    vpDict = new PdfDictionary();
+                    catalog.set(PdfName.of("ViewerPreferences"), vpDict);
+                }
+                viewerPreferences = new ViewerPreferences(vpDict);
             }
         }
         return viewerPreferences;
     }
 
     // ── Viewer preference convenience methods ──
+
+    /** Returns the predominant document reading direction.
+     * @return left-to-right when the preference is absent or unrecognized
+     * @throws IOException if the document catalog cannot be read
+     */
+    public Direction getDirection() throws IOException {
+        return "R2L".equals(getViewerPreferences().getDirection()) ? Direction.R2L : Direction.L2R;
+    }
+
+    /** Sets the predominant document reading direction.
+     * @param direction the required direction
+     * @throws IOException if the document catalog cannot be read
+     */
+    public void setDirection(Direction direction) throws IOException {
+        if (direction == null) throw new IllegalArgumentException("direction must not be null");
+        getViewerPreferences().setDirection(direction.name());
+    }
 
     /** Hide toolbar preference. */
     public boolean getHideToolbar() throws IOException { return getViewerPreferences().getHideToolbar(); }
@@ -1503,123 +1722,54 @@ public class Document implements Closeable {
         if (filePath == null) {
             throw new IllegalArgumentException("File path must not be null");
         }
-        if (optimizeRequested && parser != null) {
+        // Secure redaction must use the ordinary full rewrite, which removes
+        // unreachable historical objects. It takes priority over optimization's
+        // structural writer and also prevents mutual save-overload recursion.
+        if (!secureRewriteRequested && optimizeRequested && parser != null) {
             // Optimization aims for a SMALLER file. Linearizing adds overhead (linearization
             // dict + hint stream + duplicated first-page objects) that can outweigh the
             // resource pruning on small documents (PDFNEWNET-30310). Emit a compact rewrite
             // with cross-reference/object streams instead, which packs the surviving objects.
             //
-            // Optimization must never make the file BIGGER: when the rewrite
-            // exceeds the untouched source (format overhead can dominate on
-            // tiny or already-tightly-packed files) and the document carries
-            // no other tracked modifications, the original bytes win.
-            long sourceLen = sourceByteLength();
-            boolean fallback = sourceLen > 0 && !hasTrackedModifications();
-            java.nio.file.Path sourceBackup = null;
-            if (fallback && sourcePath != null && isSameFile(filePath, sourcePath)) {
-                // Saving over the source: the inner save destroys the bytes we
-                // may need to restore, so stash them in a sibling temp file.
-                sourceBackup = java.nio.file.Files.createTempFile("aspose-opt-src", ".pdf");
-                java.nio.file.Files.copy(java.nio.file.Paths.get(sourcePath), sourceBackup,
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            }
-            try {
-                // Pack into object streams when CompressObjects was asked for,
-                // or when the source itself already used cross-reference/object
-                // streams (shape-preserving: unpacking such files bloats them).
-                // Classic/flat sources stay flat so the compact rewrite still
-                // shrinks the file but downstream text greps see the object
-                // bodies (Aspose parity — PDFNET-39575).
-                boolean useObjStreams = optimizeUseObjectStreams || sourceUsesXRefStream();
-                save(filePath, new PdfSaveOptions().setUseObjectStreams(useObjStreams).setUseXRefStream(true));
-                optimizeRequested = false;
-                optimizeUseObjectStreams = false;
-                if (fallback && new File(filePath).length() > sourceLen) {
-                    LOG.fine(() -> "Optimized output is larger than the source ("
-                            + new File(filePath).length() + " > " + sourceLen
-                            + "); keeping the original bytes");
-                    if (sourceBackup != null) {
-                        java.nio.file.Files.copy(sourceBackup, java.nio.file.Paths.get(filePath),
-                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                    } else {
-                        try (FileOutputStream fos = new FileOutputStream(filePath)) {
-                            writeSourceTo(fos);
-                        }
-                    }
-                }
-            } finally {
-                if (sourceBackup != null) {
-                    try {
-                        java.nio.file.Files.deleteIfExists(sourceBackup);
-                    } catch (IOException ignore) {
-                        // best-effort temp cleanup
-                    }
-                }
-            }
+            // Pack into object streams when CompressObjects was asked for, or
+            // when the source itself already used cross-reference/object
+            // streams (shape-preserving: unpacking such files bloats them).
+            // Classic/flat sources stay flat so the compact rewrite still
+            // shrinks the file but downstream text greps see the object
+            // bodies (Aspose parity — PDFNET-39575).
+            //
+            // Never replace a successful rewrite with the original bytes based
+            // on size. COS mutations can happen through nested dictionaries,
+            // arrays, streams, page objects, annotations, or other late paths
+            // which cannot be proven by a finite boolean dirty summary.
+            boolean useObjStreams = optimizeUseObjectStreams || sourceUsesXRefStream();
+            save(filePath, new PdfSaveOptions().setUseObjectStreams(useObjStreams).setUseXRefStream(true));
+            optimizeRequested = false;
+            optimizeUseObjectStreams = false;
             return;
         }
-        // Check if saving to the same file we loaded from
-        if ((sourcePath != null && isSameFile(filePath, sourcePath))
-                || (sourcePath == null && sourceBytes != null && fileName != null && isSameFile(filePath, fileName))) {
-            saveToSameFile(filePath);
-        } else {
-            try (FileOutputStream fos = new FileOutputStream(filePath)) {
-                save(fos);
-            }
-        }
-    }
-
-    /**
-     * Byte length of the untouched source this document was opened from, or
-     * {@code -1} for programmatically-created documents.
-     */
-    private long sourceByteLength() {
-        if (sourceBytes != null) {
-            return sourceBytes.length;
-        }
-        if (sourcePath != null) {
-            File f = new File(sourcePath);
-            return f.isFile() ? f.length() : -1;
-        }
-        return -1;
-    }
-
-    /** Streams the untouched source bytes to {@code out}. */
-    private void writeSourceTo(OutputStream out) throws IOException {
-        if (sourceBytes != null) {
-            out.write(sourceBytes);
-            return;
-        }
-        if (sourcePath != null) {
-            java.nio.file.Files.copy(java.nio.file.Paths.get(sourcePath), out);
-        }
-    }
-
-    /**
-     * Whether the document carries user modifications this API can track
-     * (edited page contents, imported pages, new outlines, XMP changes,
-     * pending encryption). Used to decide when an optimizeResources() save
-     * may fall back to the original bytes; in-place low-level COS edits are
-     * not observable here, so callers combining such edits with
-     * optimizeResources() always get the rewritten file (the fallback only
-     * replaces output that came out LARGER than the source).
-     */
-    private boolean hasTrackedModifications() {
-        if (!pendingImports.isEmpty() || pendingEncryptor != null || pendingEncDict != null
-                || metadata != null) {
-            return true;
-        }
-        if (outlines != null && outlines.getCount() > 0) {
-            return true;
-        }
-        if (pages != null) {
-            for (Page p : pages) {
-                if (p.isContentsDirty()) {
-                    return true;
+        boolean wasOptimizeRequested = optimizeRequested;
+        boolean wasFullRewriteRequested = fullRewriteRequested;
+        boolean wasSecureRewriteRequested = secureRewriteRequested;
+        boolean saved = false;
+        try {
+            // Check if saving to the same file we loaded from
+            if ((sourcePath != null && isSameFile(filePath, sourcePath))
+                    || (sourcePath == null && sourceBytes != null && fileName != null && isSameFile(filePath, fileName))) {
+                saveToSameFile(filePath);
+            } else {
+                try (FileOutputStream fos = new FileOutputStream(filePath)) {
+                    save(fos);
                 }
             }
+            saved = true;
+        } finally {
+            if (!saved) {
+                optimizeRequested = wasOptimizeRequested;
+                fullRewriteRequested = wasFullRewriteRequested;
+                secureRewriteRequested = wasSecureRewriteRequested;
+            }
         }
-        return false;
     }
 
     /**
@@ -1692,13 +1842,30 @@ public class Document implements Closeable {
                 }
             }
 
-            if (hasCrossDocOutlines || repairedPageTree || optimizeRequested || fullRewriteRequested || pendingEncryptor != null
-                    || !pendingImports.isEmpty() || metadata != null || pdfaCompliant) {
+            boolean hasOtherPendingImports = false;
+            for (PdfObjectKey key : pendingImports.keySet()) {
+                if (!pendingPageTreeKeys.contains(key)) {
+                    hasOtherPendingImports = true;
+                    break;
+                }
+            }
+            if (hasCrossDocOutlines || repairedPageTree || optimizeRequested || fullRewriteRequested
+                    || secureRewriteRequested || pendingEncryptor != null
+                    || hasOtherPendingImports || metadata != null || pdfaCompliant) {
                 saveFullRewrite(outputStream);
                 optimizeRequested = false;
                 fullRewriteRequested = false;
+                // The parser still points at the original source, which may
+                // contain the redacted data. Keep forcing secure rewrites until
+                // an in-place save rebinds the parser to the rewritten file.
             } else {
                 Map<PdfObjectKey, PdfBase> modifiedObjects = collectModifiedObjects();
+                for (PdfObjectKey key : pendingPageTreeKeys) {
+                    PdfBase pageObject = pendingImports.get(key);
+                    if (pageObject != null) {
+                        modifiedObjects.put(key, pageObject);
+                    }
+                }
                 // Incremental append of a modified page content stream is not
                 // reliably honoured on reload for hybrid-reference / xref-stream
                 // sources (§7.5.8.4) — the appended object's xref entry is lost,
@@ -1726,12 +1893,14 @@ public class Document implements Closeable {
                     saveFullRewrite(outputStream);
                     optimizeRequested = false;
                     fullRewriteRequested = false;
+                    secureRewriteRequested = false;
                 } else if (!modifiedObjects.isEmpty() && (sourcePath != null || sourceBytes != null)) {
                     saveIncremental(outputStream, modifiedObjects);
                 } else {
                     saveFullRewrite(outputStream);
                     optimizeRequested = false;
                     fullRewriteRequested = false;
+                    secureRewriteRequested = false;
                 }
             }
         } else {
@@ -1739,6 +1908,7 @@ public class Document implements Closeable {
             saveNewDocument(outputStream);
             optimizeRequested = false;
             fullRewriteRequested = false;
+            secureRewriteRequested = false;
         }
     }
 
@@ -1958,6 +2128,16 @@ public class Document implements Closeable {
     }
 
     /**
+     * Requests a history-free, non-incremental rewrite for a destructive
+     * operation such as secure redaction. The rewrite also prunes unreachable
+     * objects so deleted content is not retained in an older object copy.
+     */
+    public void requestSecureRewrite() {
+        secureRewriteRequested = true;
+        fullRewriteRequested = true;
+    }
+
+    /**
      * Removes the given objects from the underlying parser so they are not
      * written on the next full rewrite. Used to drop object subtrees that became
      * orphaned by an in-memory edit (e.g. embedded font programs left unreferenced
@@ -2132,40 +2312,60 @@ public class Document implements Closeable {
      * @throws IOException if writing fails
      */
     public void save(String filePath, SaveFormat format) throws IOException {
-        if (format == SaveFormat.Html) {
-            save(filePath, new HtmlSaveOptions());
-        } else if (format == SaveFormat.DocX || format == SaveFormat.Doc) {
-            save(filePath, new DocSaveOptions());
-        } else if (format == SaveFormat.Xlsx || format == SaveFormat.Excel) {
-            save(filePath, new ExcelSaveOptions());
-        } else if (format == SaveFormat.Markdown) {
-            save(filePath, new MarkdownSaveOptions());
-        } else {
-            save(filePath);
+        requireSupportedSaveFormat(format);
+        switch (format) {
+            case Pdf:
+                save(filePath);
+                break;
+            case Html:
+                save(filePath, new HtmlSaveOptions());
+                break;
+            case DocX:
+                save(filePath, new DocSaveOptions());
+                break;
+            case Xlsx:
+            case Excel:
+                save(filePath, new ExcelSaveOptions());
+                break;
+            case Markdown:
+                save(filePath, new MarkdownSaveOptions());
+                break;
+            default:
+                throw unsupportedSaveFormat(format);
         }
     }
 
     /**
      * Saves the document to a stream in the given format (Aspose.PDF
-     * {@code Document.Save(Stream, SaveFormat)}). {@link SaveFormat#Doc} and
-     * {@link SaveFormat#DocX} both produce an OOXML package (there is no
-     * binary Word 97 serializer).
+     * {@code Document.Save(Stream, SaveFormat)}). Binary Word 97 ({@link
+     * SaveFormat#Doc}) and XML ({@link SaveFormat#Xml}) are rejected because
+     * this FOSS build has no serializers for those formats.
      *
      * @param outputStream the output stream (not closed by this method)
      * @param format       the desired output format
      * @throws IOException if writing fails
      */
     public void save(OutputStream outputStream, SaveFormat format) throws IOException {
-        if (format == SaveFormat.Html) {
-            save(outputStream, new HtmlSaveOptions());
-        } else if (format == SaveFormat.DocX || format == SaveFormat.Doc) {
-            save(outputStream, new DocSaveOptions());
-        } else if (format == SaveFormat.Xlsx || format == SaveFormat.Excel) {
-            save(outputStream, new ExcelSaveOptions());
-        } else if (format == SaveFormat.Markdown) {
-            save(outputStream, new MarkdownSaveOptions());
-        } else {
-            save(outputStream);
+        requireSupportedSaveFormat(format);
+        switch (format) {
+            case Pdf:
+                save(outputStream);
+                break;
+            case Html:
+                save(outputStream, new HtmlSaveOptions());
+                break;
+            case DocX:
+                save(outputStream, new DocSaveOptions());
+                break;
+            case Xlsx:
+            case Excel:
+                save(outputStream, new ExcelSaveOptions());
+                break;
+            case Markdown:
+                save(outputStream, new MarkdownSaveOptions());
+                break;
+            default:
+                throw unsupportedSaveFormat(format);
         }
     }
 
@@ -2193,17 +2393,8 @@ public class Document implements Closeable {
             save(filePath, (MarkdownSaveOptions) options);
         } else if (options instanceof PdfSaveOptions) {
             save(filePath, (PdfSaveOptions) options);
-        } else if (options.getSaveFormat() == SaveFormat.Html) {
-            save(filePath, new HtmlSaveOptions());
-        } else if (options.getSaveFormat() == SaveFormat.DocX) {
-            save(filePath, new DocSaveOptions());
-        } else if (options.getSaveFormat() == SaveFormat.Xlsx
-                || options.getSaveFormat() == SaveFormat.Excel) {
-            save(filePath, new ExcelSaveOptions());
-        } else if (options.getSaveFormat() == SaveFormat.Markdown) {
-            save(filePath, new MarkdownSaveOptions());
         } else {
-            save(filePath);
+            dispatchGenericSaveFormat(filePath, options.getSaveFormat());
         }
     }
 
@@ -2226,6 +2417,15 @@ public class Document implements Closeable {
         // from the parser and never route through save(OutputStream), so without
         // this the authored text of a newly appended page would be dropped.
         renderPendingPageOverlays();
+        // Secure redaction is a destructive operation. Do not let a caller
+        // accidentally route it through a structural writer that copies the
+        // parser's historical revisions verbatim. The ordinary full rewrite
+        // is the safety contract; compression/linearization can be applied by
+        // a later, explicitly separate operation if required.
+        if (secureRewriteRequested) {
+            save(filePath);
+            return;
+        }
         // Linearize / compressed writers re-read from the parser's reader while
         // building the output, so opening a FileOutputStream on the same path
         // first (which truncates on Windows) would yank the parser's bytes out
@@ -2370,8 +2570,80 @@ public class Document implements Closeable {
         if (filePath == null) {
             throw new IllegalArgumentException("File path must not be null");
         }
-        java.nio.file.Files.writeString(java.nio.file.Path.of(filePath), htmlText(options),
-                StandardCharsets.UTF_8);
+        if (options != null && options.isSplitIntoPages()) {
+            saveSplitHtml(filePath, options);
+            return;
+        }
+        java.nio.file.Path output = java.nio.file.Path.of(filePath);
+        String html = htmlText(options, output);
+        if (!saveHtmlByStrategy(options, html, 1, 0, output.getFileName().toString())) {
+            java.nio.file.Files.writeString(output, html, StandardCharsets.UTF_8);
+        }
+    }
+
+    /** Writes one self-contained HTML file per selected source page. */
+    private void saveSplitHtml(String filePath, HtmlSaveOptions options) throws IOException {
+        flushDirtyPages();
+        Document renderDoc = materializeDynamicXfaForHtml();
+        try {
+            int[] selected = PdfToHtmlConverter.selectedPageNumbers(renderDoc, options);
+            java.nio.file.Path output = java.nio.file.Path.of(filePath);
+            String name = output.getFileName().toString();
+            int dot = name.lastIndexOf('.');
+            String stem = dot > 0 ? name.substring(0, dot) : name;
+            String extension = dot > 0 ? name.substring(dot) : "";
+            PdfToHtmlConverter converter = new PdfToHtmlConverter(output);
+            for (int i = 0; i < selected.length; i++) {
+                java.nio.file.Path pageFile = output.resolveSibling(stem + (i + 1) + extension);
+                String html = options.getOutputMode() == HtmlOutputMode.STRUCTURAL
+                        ? structuralHtmlForPages(renderDoc, options, new int[] {selected[i]})
+                        : converter.convertPages(renderDoc, options, new int[] {selected[i]}, i + 1);
+                if (!saveHtmlByStrategy(options, html, i + 1, selected[i], pageFile.getFileName().toString())) {
+                    java.nio.file.Files.writeString(pageFile, html, StandardCharsets.UTF_8);
+                }
+            }
+        } finally {
+            if (renderDoc != this) renderDoc.close();
+        }
+    }
+
+    /** Invokes custom saving and reports whether it accepted this markup. */
+    private static boolean saveHtmlByStrategy(HtmlSaveOptions options, String html, int htmlPage,
+                                               int pdfPage, String fileName) throws IOException {
+        if (options == null || options.getCustomHtmlSavingStrategy() == null) return false;
+        HtmlSaveOptions.HtmlPageMarkupSavingInfo info = new HtmlSaveOptions.HtmlPageMarkupSavingInfo();
+        info.setHtmlHostPageNumber(htmlPage);
+        info.setPdfHostPageNumber(pdfPage);
+        info.setSupposedFileName(fileName);
+        try (java.io.InputStream content = new java.io.ByteArrayInputStream(html.getBytes(StandardCharsets.UTF_8))) {
+            info.setContentStream(content);
+            options.getCustomHtmlSavingStrategy().invoke(info);
+        }
+        return !info.isCustomProcessingCancelled();
+    }
+
+    /** Delivers each independent HTML page through the custom strategy. */
+    private void saveSplitHtmlToStrategy(HtmlSaveOptions options) throws IOException {
+        if (options.getCustomHtmlSavingStrategy() == null) {
+            throw new UnsupportedOperationException("Split HTML stream output requires a custom HTML saving strategy");
+        }
+        flushDirtyPages();
+        Document renderDoc = materializeDynamicXfaForHtml();
+        try {
+            int[] selected = PdfToHtmlConverter.selectedPageNumbers(renderDoc, options);
+            PdfToHtmlConverter converter = new PdfToHtmlConverter();
+            for (int i = 0; i < selected.length; i++) {
+                String html = options.getOutputMode() == HtmlOutputMode.STRUCTURAL
+                        ? structuralHtmlForPages(renderDoc, options, new int[] {selected[i]})
+                        : converter.convertPages(renderDoc, options, new int[] {selected[i]}, i + 1);
+                if (!saveHtmlByStrategy(options, html, i + 1, selected[i], "page" + (i + 1) + ".html")) {
+                    throw new IOException("Custom HTML saving was cancelled for page " + selected[i]
+                            + "; split stream output has no default file destination");
+                }
+            }
+        } finally {
+            if (renderDoc != this) renderDoc.close();
+        }
     }
 
     /**
@@ -2386,6 +2658,10 @@ public class Document implements Closeable {
      * is off.</p>
      */
     private String htmlText(HtmlSaveOptions options) throws IOException {
+        return htmlText(options, null);
+    }
+
+    private String htmlText(HtmlSaveOptions options, java.nio.file.Path output) throws IOException {
         flushDirtyPages();
         if (options == null) {
             options = new HtmlSaveOptions();
@@ -2393,9 +2669,12 @@ public class Document implements Closeable {
         Document renderDoc = materializeDynamicXfaForHtml();
         try {
             if (options.getOutputMode() == HtmlOutputMode.STRUCTURAL) {
-                return org.aspose.pdf.sdm.html.StructuralHtmlPipeline.toHtml(renderDoc, options);
+                if (options.getExplicitListOfSavedPages() == null)
+                    return org.aspose.pdf.sdm.html.StructuralHtmlPipeline.toHtml(renderDoc, options);
+                return structuralHtmlForPages(renderDoc, options,
+                        PdfToHtmlConverter.selectedPageNumbers(renderDoc, options));
             }
-            return new PdfToHtmlConverter().convert(renderDoc, options);
+            return new PdfToHtmlConverter(output).convert(renderDoc, options);
         } finally {
             if (renderDoc != this) {
                 try {
@@ -2403,6 +2682,54 @@ public class Document implements Closeable {
                 } catch (IOException ignore) {
                     // best-effort cleanup of the transient painted document
                 }
+            }
+        }
+    }
+
+    /**
+     * Builds a structural model for selected pages. Single-page projections of
+     * tagged documents and non-XFA forms retain the original document graph.
+     * Other subsets use page import when no document-level graph is required.
+     */
+    private static String structuralHtmlForPages(Document source, HtmlSaveOptions options, int[] selected)
+            throws IOException {
+        boolean fullInOrder = selected.length == source.getPages().getCount();
+        for (int i = 0; fullInOrder && i < selected.length; i++) {
+            fullInOrder = selected[i] == i + 1;
+        }
+        if (fullInOrder) {
+            return org.aspose.pdf.sdm.html.StructuralHtmlPipeline.toHtml(source, options);
+        }
+        PdfDictionary catalog = source.getCatalog();
+        if (catalog != null && catalog.get("StructTreeRoot") != null && catalog.get("AcroForm") == null
+                && selected.length == 1) {
+            if (!org.aspose.pdf.sdm.enrich.TaggedSdmEnricher.isTagged(source))
+                throw new UnsupportedOperationException("Cannot safely select an invalid tagged structure");
+            return org.aspose.pdf.sdm.html.StructuralHtmlPipeline.toHtml(source, options, selected[0]);
+        }
+        if (catalog != null && catalog.get("StructTreeRoot") == null && catalog.get("AcroForm") != null
+                && selected.length == 1) {
+            PdfDictionary acroForm = catalog.getDictionary("AcroForm");
+            if (acroForm == null || acroForm.get("XFA") != null) {
+                throw new UnsupportedOperationException("Cannot safely select pages from an XFA form");
+            }
+            return org.aspose.pdf.sdm.html.StructuralHtmlPipeline.toHtml(source, options, selected[0]);
+        }
+        if (catalog != null && (catalog.get("StructTreeRoot") != null || catalog.get("AcroForm") != null)) {
+            throw new UnsupportedOperationException(
+                    "Structural HTML page subsets of tagged documents or forms are not supported");
+        }
+        try (Document subset = new Document()) {
+            for (int page : selected) {
+                subset.getPages().add(source.getPages().get(page));
+            }
+            subset.getInfo().setTitle(source.getInfo().getTitle());
+            subset.getInfo().setAuthor(source.getInfo().getAuthor());
+            // Reopening materializes direct in-memory streams for the SDM reader.
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            subset.save(bytes);
+            try (Document reopened = new Document(new ByteArrayInputStream(bytes.toByteArray()))) {
+                return org.aspose.pdf.sdm.html.StructuralHtmlPipeline.toHtml(reopened, options);
             }
         }
     }
@@ -2461,6 +2788,7 @@ public class Document implements Closeable {
         if (filePath == null) {
             throw new IllegalArgumentException("File path must not be null");
         }
+        requireDocxSaveOptions(options);
         flushDirtyPages();
         try (FileOutputStream fos = new FileOutputStream(filePath)) {
             org.aspose.pdf.sdm.docx.StructuralDocxPipeline.toDocx(this, options, fos);
@@ -2478,6 +2806,7 @@ public class Document implements Closeable {
         if (outputStream == null) {
             throw new IllegalArgumentException("Output stream must not be null");
         }
+        requireDocxSaveOptions(options);
         flushDirtyPages();
         org.aspose.pdf.sdm.docx.StructuralDocxPipeline.toDocx(this, options, outputStream);
         outputStream.flush();
@@ -2602,8 +2931,15 @@ public class Document implements Closeable {
         if (outputStream == null) {
             throw new IllegalArgumentException("Output stream must not be null");
         }
-        outputStream.write(htmlText(options).getBytes(StandardCharsets.UTF_8));
-        outputStream.flush();
+        if (options != null && options.isSplitIntoPages()) {
+            saveSplitHtmlToStrategy(options);
+            return;
+        }
+        String html = htmlText(options);
+        if (!saveHtmlByStrategy(options, html, 1, 0, null)) {
+            outputStream.write(html.getBytes(StandardCharsets.UTF_8));
+            outputStream.flush();
+        }
     }
 
     /**
@@ -2620,6 +2956,12 @@ public class Document implements Closeable {
             throw new IllegalArgumentException("Output stream must not be null");
         }
         flushDirtyPages();
+        // See the file-path overload: a secure redaction must not be sent to a
+        // writer which can preserve historical bytes.
+        if (secureRewriteRequested) {
+            save(outputStream);
+            return;
+        }
         if (options != null && options.isLinearize()) {
             if (parser == null) {
                 throw new IOException("Cannot linearize a new (unparsed) document");
@@ -2658,15 +3000,53 @@ public class Document implements Closeable {
             save(outputStream, (ExcelSaveOptions) options);
         } else if (options instanceof PdfSaveOptions) {
             save(outputStream, (PdfSaveOptions) options);
-        } else if (options.getSaveFormat() == SaveFormat.Html) {
-            save(outputStream, new HtmlSaveOptions());
-        } else if (options.getSaveFormat() == SaveFormat.DocX) {
-            save(outputStream, new DocSaveOptions());
-        } else if (options.getSaveFormat() == SaveFormat.Xlsx
-                || options.getSaveFormat() == SaveFormat.Excel) {
-            save(outputStream, new ExcelSaveOptions());
         } else {
-            save(outputStream);
+            dispatchGenericSaveFormat(outputStream, options.getSaveFormat());
+        }
+    }
+
+    private static void requireSupportedSaveFormat(SaveFormat format) {
+        if (format == null) {
+            throw new IllegalArgumentException("Save format must not be null");
+        }
+        if (format == SaveFormat.Doc || format == SaveFormat.Xml) {
+            throw unsupportedSaveFormat(format);
+        }
+    }
+
+    private static UnsupportedOperationException unsupportedSaveFormat(SaveFormat format) {
+        return new UnsupportedOperationException("Save format is not supported: " + format);
+    }
+
+    private static void requireDocxSaveOptions(DocSaveOptions options) {
+        if (options != null && options.getFormat() == DocSaveOptions.DocFormat.Doc) {
+            throw new UnsupportedOperationException("Binary Word 97 .doc output is not supported");
+        }
+    }
+
+    private void dispatchGenericSaveFormat(String filePath, SaveFormat format) throws IOException {
+        requireSupportedSaveFormat(format);
+        switch (format) {
+            case Html: save(filePath, new HtmlSaveOptions()); break;
+            case DocX: save(filePath, new DocSaveOptions()); break;
+            case Xlsx:
+            case Excel: save(filePath, new ExcelSaveOptions()); break;
+            case Markdown: save(filePath, new MarkdownSaveOptions()); break;
+            case Pdf: save(filePath); break;
+            default: throw unsupportedSaveFormat(format);
+        }
+    }
+
+    private void dispatchGenericSaveFormat(OutputStream outputStream, SaveFormat format) throws IOException {
+        requireSupportedSaveFormat(format);
+        switch (format) {
+            case Html: save(outputStream, new HtmlSaveOptions()); break;
+            case DocX: save(outputStream, new DocSaveOptions()); break;
+            case Xlsx:
+            case Excel: save(outputStream, new ExcelSaveOptions()); break;
+            case Markdown: save(outputStream, new MarkdownSaveOptions()); break;
+            case Pdf: save(outputStream); break;
+            default: throw unsupportedSaveFormat(format);
         }
     }
 
@@ -2678,6 +3058,28 @@ public class Document implements Closeable {
      */
     public String getSourcePath() {
         return sourcePath;
+    }
+
+    /**
+     * Returns a copy of the untouched bytes from which this document was opened.
+     * For file-backed documents the current file contents are read. New documents
+     * that have not been opened from a PDF have no source bytes and return null.
+     *
+     * <p>This is intended for security-sensitive consumers such as PDF signature
+     * verification, which must validate the original byte ranges rather than a
+     * reconstructed object model.</p>
+     *
+     * @return source PDF bytes, or null when no source PDF exists
+     * @throws IOException if a file-backed source cannot be read
+     */
+    public byte[] getSourceBytesForVerification() throws IOException {
+        if (sourceBytes != null) {
+            return sourceBytes.clone();
+        }
+        if (sourcePath != null) {
+            return java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(sourcePath));
+        }
+        return null;
     }
 
     /**
@@ -2742,8 +3144,8 @@ public class Document implements Closeable {
      * Flattens the entire document: bakes all annotation and form field appearances
      * into page content streams, then removes annotations and form fields.
      * <p>
-     * This iterates all pages calling {@link Page#flattenAnnotations()}, then
-     * calls {@link Form#flatten()} to remove form fields. After flattening,
+     * This first flattens form fields, then processes remaining page annotations.
+     * After flattening,
      * annotations and form fields are no longer interactive -- their visual
      * appearance becomes part of the static page content.
      * </p>
@@ -2751,11 +3153,11 @@ public class Document implements Closeable {
      * @throws IOException if reading pages, annotations, or form data fails
      */
     public void flatten() throws IOException {
+        getForm().flatten();
         PageCollection pgs = getPages();
         for (int i = 1; i <= pgs.getCount(); i++) {
             pgs.get(i).flattenAnnotations();
         }
-        getForm().flatten();
     }
 
     /**
@@ -2769,11 +3171,11 @@ public class Document implements Closeable {
      * @throws IOException if reading pages, annotations, or form data fails
      */
     public void flatten(Form.FlattenSettings settings) throws IOException {
+        getForm().flatten(settings);
         PageCollection pgs = getPages();
         for (int i = 1; i <= pgs.getCount(); i++) {
             pgs.get(i).flattenAnnotations();
         }
-        getForm().flatten(settings);
     }
 
     /**
@@ -2901,6 +3303,16 @@ public class Document implements Closeable {
             PdfBase o = pendingImports.get(k);
             return o != null ? o : pd;
         });
+    }
+
+    /** Registers a newly created page as an indirect page-tree child. */
+    PdfObjectReference registerPageTreeChild(Page page, boolean newBlankPage) {
+        boolean newlyCreated = page.getPdfDictionary().getObjectKey() == null;
+        PdfObjectReference ref = getOrAssignPageReference(page);
+        if (newlyCreated && newBlankPage) {
+            pendingPageTreeKeys.add(ref.getKey());
+        }
+        return ref;
     }
 
     /** Returns the pending-imports map (package-private for PageCollection/save paths). */
@@ -3069,6 +3481,12 @@ public class Document implements Closeable {
         writer.setPreserveHybridXRef(trailer.get(PdfName.of("XRefStm")) != null);
         trailer.remove(PdfName.of("Prev"));
         trailer.remove(PdfName.of("XRefStm"));
+        if (secureRewriteRequested) {
+            // A destructive edit must not copy unreachable objects from older
+            // revisions. Keeping only the trailer-reachable graph removes stale
+            // content streams and old annotation/object copies.
+            retainReachableObjects(objects, trailer);
+        }
         configureExistingEncryption(writer, trailer);
         maxObjNum = applyPendingEncryption(writer, trailer, objects, maxObjNum);
         writer.write(trailer, objects);
@@ -3100,15 +3518,34 @@ public class Document implements Closeable {
     }
 
     private void saveToSameFileWith(String filePath, IOConsumer writer) throws IOException {
-        Path target = Path.of(filePath);
+        // Always create the temporary file beside the target. This is important
+        // for relative paths and preserves the same-filesystem atomic move
+        // guarantee on Windows and other platforms.
+        Path target = Path.of(filePath).toAbsolutePath().normalize();
         Path tempFile = java.nio.file.Files.createTempFile(target.getParent(), "openpdf-", ".tmp");
         try {
             try (FileOutputStream fos = new FileOutputStream(tempFile.toFile())) {
                 writer.accept(fos);
             }
-            // Close the parser's reader to release the file handle (required on Windows)
-            if (parser != null) {
-                parser.close();
+            // Close the parser's reader to release the file handle (required on
+            // Windows). The old parser must not survive the commit: its cached
+            // objects and reader point to the superseded revision.
+            PDFParser oldParser = parser;
+            PDFDecryptor oldDecryptor = oldParser != null ? oldParser.getDecryptor() : null;
+            if (oldParser != null) {
+                try {
+                    oldParser.close();
+                } catch (IOException closeFailure) {
+                    try {
+                        parser = openCommittedParser(target, oldDecryptor);
+                        resetParserBackedState();
+                    } catch (IOException restoreFailure) {
+                        closeFailure.addSuppressed(restoreFailure);
+                        parser = null;
+                        resetParserBackedState();
+                    }
+                    throw closeFailure;
+                }
             }
             // Replace original with temp — try atomic move first
             try {
@@ -3117,17 +3554,90 @@ public class Document implements Closeable {
                         java.nio.file.StandardCopyOption.ATOMIC_MOVE);
             } catch (java.nio.file.AtomicMoveNotSupportedException e) {
                 // Fallback: non-atomic replace
-                java.nio.file.Files.move(tempFile, target,
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                try {
+                    java.nio.file.Files.move(tempFile, target,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException moveFailure) {
+                    restoreParserAfterFailedCommit(target, oldDecryptor, moveFailure);
+                    throw moveFailure;
+                }
+            } catch (IOException moveFailure) {
+                restoreParserAfterFailedCommit(target, oldDecryptor, moveFailure);
+                throw moveFailure;
+            }
+            // Rebind this Document to the committed file. Reusing the closed
+            // parser would make the next save dereference a closed reader and
+            // fail (typically as an NPE in PDFParser.getCatalog()).
+            try {
+                PDFParser replacement = openCommittedParser(target, oldDecryptor);
+                parser = replacement;
+                resetParserBackedState();
+            } catch (IOException reopenFailure) {
+                // The file has already been committed and is valid only if it
+                // can be parsed. Do not retain a closed parser that would turn
+                // later calls into an unrelated NullPointerException.
+                parser = null;
+                resetParserBackedState();
+                throw reopenFailure;
             }
             this.sourcePath = filePath;
             this.fileName = filePath;
             this.sourceBytes = null;
             this.optimizeRequested = false;
             this.fullRewriteRequested = false;
+            this.secureRewriteRequested = false;
         } finally {
             java.nio.file.Files.deleteIfExists(tempFile);
         }
+    }
+
+    private void restoreParserAfterFailedCommit(Path target, PDFDecryptor oldDecryptor,
+                                                IOException moveFailure) {
+        try {
+            parser = openCommittedParser(target, oldDecryptor);
+            resetParserBackedState();
+        } catch (IOException restoreFailure) {
+            moveFailure.addSuppressed(restoreFailure);
+            parser = null;
+            resetParserBackedState();
+        }
+    }
+
+    /** Opens the newly committed revision before exposing it through this Document. */
+    private PDFParser openCommittedParser(Path target, PDFDecryptor oldDecryptor) throws IOException {
+        RandomAccessReader reader = RandomAccessReader.fromFile(target.toFile());
+        PDFParser replacement = new PDFParser(reader);
+        try {
+            replacement.parse();
+            if (oldDecryptor != null && oldDecryptor.isActive()) {
+                replacement.setDecryptor(oldDecryptor);
+            }
+            return replacement;
+        } catch (IOException | RuntimeException failure) {
+            try {
+                replacement.close();
+            } catch (IOException closeFailure) {
+                failure.addSuppressed(closeFailure);
+            }
+            throw failure;
+        }
+    }
+
+    /** Drops wrappers and caches that belong to the parser revision just replaced. */
+    private void resetParserBackedState() {
+        pages = null;
+        info = null;
+        outlines = null;
+        form = null;
+        embeddedFiles = null;
+        viewerPreferences = null;
+        metadata = null;
+        namedDestinations = null;
+        taggedContent = null;
+        pendingImports.clear();
+        pendingPageTreeKeys.clear();
+        nextNewObjectNumber = -1;
+        editedPageContentsThisSave = false;
     }
 
     /**
@@ -3198,6 +3708,10 @@ public class Document implements Closeable {
                 boolean hasParagraphs = page.getParagraphs() != null && !page.getParagraphs().isEmpty();
                 if (hasParagraphs || !page.getLayoutStamps().isEmpty()) {
                     layoutEngine.layout(page);
+                } else if (page.getHeader() != null || page.getFooter() != null) {
+                    // Preserve existing page operators while adding page furniture
+                    // even when there are no flowing body paragraphs.
+                    page.applyHeaderFooterOverlay(pageNum, totalPages);
                 }
             }
         }
@@ -4296,6 +4810,9 @@ public void decrypt() throws IOException {
         }
         if (options.getFormat() != null && options.getFormat().isPdfA()) {
             isolatePageGraphicsState();
+            if (options.getErrorAction() != null && options.getErrorAction().isDelete()) {
+                removeUnresolvedEmptyFontSelections();
+            }
             materializeInheritedPageResources();
             // PDF/A (ISO 19005) forbids a hybrid-reference cross-reference: the
             // file must use either a single classic xref table or a single xref
@@ -4317,6 +4834,32 @@ public void decrypt() throws IOException {
             metadata = new XmpMetadata(((PdfStream) metadataObject).getDecodedData());
         }
         return pdfaCompliant;
+    }
+
+    /** Removes unresolved empty font selections when deletion is requested. */
+    private void removeUnresolvedEmptyFontSelections() throws IOException {
+        for (Page page : getPages()) {
+            OperatorCollection ops = page.getContents();
+            Resources resources = page.getResources();
+            PdfDictionary fonts = resources == null ? null : resources.getFonts();
+            // An empty PDF name is valid if it actually identifies a resource
+            // (ISO 32000-1 §§7.3.5, 7.8.3). Only remove unresolved selections.
+            boolean hasEmptyNamedFont = fonts != null && fonts.containsKey("");
+            boolean changed = false;
+            for (int i = ops.size() - 1; i >= 0; i--) {
+                Operator op = ops.getAt(i);
+                if (op instanceof org.aspose.pdf.operators.SelectFont) {
+                    String name = ((org.aspose.pdf.operators.SelectFont) op).getFontName();
+                    if ((name == null || name.isEmpty()) && !hasEmptyNamedFont) {
+                        ops.removeAt(i);
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) {
+                page.markContentsDirty();
+            }
+        }
     }
 
     /**
@@ -4701,12 +5244,12 @@ public void decrypt() throws IOException {
         String fontName = textState != null && textState.getFontName() != null
                 ? textState.getFontName() : "Helvetica";
         double fontSize = textState != null && textState.getFontSize() > 0
-                ? textState.getFontSize() : 12.0;
+                ? textState.getFontSize() : 10.0;
         // Match LayoutEngine: when LineSpacing is set, the rendered
         // baseline-to-baseline distance is max(fontSize, lineSpacing).
         double lineHeight = textState != null && textState.getLineSpacing() > 0
                 ? Math.max(fontSize, textState.getLineSpacing())
-                : TextLayoutHelper.getLineHeight(fontName, fontSize);
+                : fontSize;
         MarginInfo margin = fragment.getMargin();
         double topMargin = margin != null ? margin.getTop() : 0;
         double bottomMargin = margin != null ? margin.getBottom() : 0;
@@ -4860,7 +5403,7 @@ public void decrypt() throws IOException {
             String fontName = textState != null && textState.getFontName() != null
                     ? textState.getFontName() : "Helvetica";
             double fontSize = textState != null && textState.getFontSize() > 0
-                    ? textState.getFontSize() : 12.0;
+                    ? textState.getFontSize() : 10.0;
             double usableWidth = Math.max(1, availableWidth
                     - (margin != null ? margin.getLeft() + margin.getRight() : 0));
             int lineCount = TextLayoutHelper.wrapText(fragment.getText(), fontName, fontSize, usableWidth).size();
@@ -4871,7 +5414,7 @@ public void decrypt() throws IOException {
             // paginator overpacked a page and the renderer clipped the overflow rows.
             double lineHeight = textState != null && textState.getLineSpacing() > 0
                     ? Math.max(fontSize, textState.getLineSpacing())
-                    : TextLayoutHelper.getLineHeight(fontName, fontSize);
+                    : fontSize;
             return top + bottom + Math.max(1, lineCount) * lineHeight;
         }
 
@@ -4881,6 +5424,11 @@ public void decrypt() throws IOException {
                 total += estimateRowHeight(row, (Table) paragraph, availableWidth);
             }
             return total;
+        }
+
+        if (paragraph instanceof org.aspose.pdf.drawing.Graph) {
+            org.aspose.pdf.drawing.Graph graph = (org.aspose.pdf.drawing.Graph) paragraph;
+            return top + bottom + (graph.isChangePosition() ? graph.getHeight() : 0);
         }
 
         return top + bottom + 14;
@@ -5324,6 +5872,10 @@ public void decrypt() throws IOException {
                 editedPageContentsThisSave = true;
             }
             p.flushContentsIfDirty();
+            if (p.flushSyntheticTextFragments()) {
+                editedPageContentsThisSave = true;
+                requestFullRewrite();
+            }
         }
     }
 

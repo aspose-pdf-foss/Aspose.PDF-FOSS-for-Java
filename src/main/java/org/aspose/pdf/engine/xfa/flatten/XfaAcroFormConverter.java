@@ -160,7 +160,7 @@ public final class XfaAcroFormConverter {
             XfaPainter.attach(page, b);
             // create the interactive widgets at their laid-out rectangles
             for (Place pw : widgets) {
-                placeWidget(pw, form, page, byElement, usedNames, r);
+                placeWidget(pw, form, page, byElement, usedNames, r, resolver);
                 placed.add(pw.el);
                 if (pw.opts != null) {
                     placed.addAll(pw.opts);
@@ -357,7 +357,7 @@ public final class XfaAcroFormConverter {
     }
 
     private static void placeWidget(Place pw, Form form, Page page, Map<Element, FormField> byElement,
-                                    Set<String> usedNames, XfaFlattener.Result r) {
+                                    Set<String> usedNames, XfaFlattener.Result r, XfaFontResolver resolver) {
         if (pw.button) {
             placeButton(pw.el, pw.rect, form, page, usedNames, r);
             return;
@@ -370,12 +370,105 @@ public final class XfaAcroFormConverter {
         FormField f = byElement.get(pw.el);
         if (f != null) {
             org.aspose.pdf.forms.Field field = XfaFlattener.placeField(f, form, page, pw.rect, usedNames, r);
+            if (field instanceof org.aspose.pdf.forms.TextBoxField) {
+                installUnicodeAppearance((org.aspose.pdf.forms.TextBoxField) field, pw.el, pw.rect, resolver);
+            }
             if (field != null && pw.invalid) {
                 // Red border colour on the widget too (so a viewer redraws it red on focus/print),
                 // matching the painted highlight. ISO 32000-1 §12.5.6.19 /MK /BC.
                 field.getCharacteristics().setBorder(org.aspose.pdf.Color.fromRgb(0.8, 0.0, 0.0));
             }
         }
+    }
+
+    private static void installUnicodeAppearance(org.aspose.pdf.forms.TextBoxField field, Element element,
+                                                 Rectangle rect, XfaFontResolver resolver) {
+        String value = field.getValue();
+        if (value == null || java.nio.charset.StandardCharsets.ISO_8859_1.newEncoder().canEncode(value)) return;
+        XfaFontResolver.Embedded font = resolver.resolve("Arial", false, false);
+        if (font == null || field.getNormalAppearance() == null) return;
+        for (int i = 0; i < value.length();) {
+            int cp = value.codePointAt(i);
+            if (cp != '\r' && cp != '\n' && font.reader.getGlyphId(cp) == 0) return;
+            i += Character.charCount(cp);
+        }
+        double size = XfaPainter.valueFontSize(element);
+        if (size <= 0) size = 10;
+        float[] color = XfaPainter.valueFontColor(element);
+        // ISO 32000-1 §§9.7, 9.10.3: encode Unicode values with an embedded
+        // composite font and its ToUnicode map, rather than a single-byte font.
+        ContentStreamBuilder b = new ContentStreamBuilder();
+        String fontName = b.registerEmbeddedFont(font.fontKey, font.type0Dict, font.reader);
+        b.beginText();
+        b.setFont(fontName, size);
+        b.setRGBFillColor(color[0], color[1], color[2]);
+        String[] lines = value.split("\\r\\n|\\r|\\n", -1);
+        double y = Math.max(0, rect.getHeight() - size);
+        b.moveText(2, y);
+        for (int i = 0; i < lines.length; i++) {
+            if (i != 0) b.moveText(0, -size * 1.2);
+            b.showText(lines[i]);
+        }
+        b.endText();
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary fonts = new org.aspose.pdf.engine.pdfobjects.PdfDictionary();
+        fonts.set(fontName, font.type0Dict);
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary resources = new org.aspose.pdf.engine.pdfobjects.PdfDictionary();
+        resources.set("Font", fonts);
+        org.aspose.pdf.engine.pdfobjects.PdfStream appearance = field.getNormalAppearance().getPdfStream();
+        appearance.set("Resources", resources);
+        appearance.setDecodedData(value.codePoints().anyMatch(cp ->
+                Character.getDirectionality(cp) == Character.DIRECTIONALITY_RIGHT_TO_LEFT
+                || Character.getDirectionality(cp) == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC)
+                ? rtlAppearance(lines, fontName, font.reader, rect, size, color)
+                : b.toByteArray());
+    }
+
+    private static byte[] rtlAppearance(String[] lines, String fontName,
+                                         org.aspose.pdf.engine.font.ttf.TrueTypeReader reader,
+                                         Rectangle rect, double size, float[] color) {
+        StringBuilder out = new StringBuilder();
+        out.append("BT\n/").append(fontName).append(' ').append(size).append(" Tf\n")
+                .append(color[0]).append(' ').append(color[1]).append(' ').append(color[2]).append(" rg\n");
+        for (int lineNo = 0; lineNo < lines.length; lineNo++) {
+            String line = lines[lineNo];
+            java.text.Bidi bidi = new java.text.Bidi(line, java.text.Bidi.DIRECTION_DEFAULT_RIGHT_TO_LEFT);
+            int count = line.codePointCount(0, line.length());
+            if (count == 0) continue;
+            Integer[] order = new Integer[count];
+            byte[] levels = new byte[count];
+            int[] gids = new int[count];
+            double[] widths = new double[count];
+            double totalWidth = 0;
+            for (int i = 0, offset = 0; i < count; i++) {
+                int cp = line.codePointAt(offset);
+                order[i] = i;
+                levels[i] = (byte) bidi.getLevelAt(offset);
+                gids[i] = reader.getGlyphId(cp);
+                widths[i] = reader.getAdvanceWidth(gids[i]) * size / reader.getUnitsPerEm();
+                totalWidth += widths[i];
+                offset += Character.charCount(cp);
+            }
+            java.text.Bidi.reorderVisually(levels, 0, order, 0, count);
+            double[] x = new double[count];
+            double cursor = Math.max(2, rect.getWidth() - 2 - totalWidth);
+            for (int index : order) {
+                x[index] = cursor;
+                cursor += widths[index];
+            }
+            double y = Math.max(0, rect.getHeight() - size) - lineNo * size * 1.2;
+            out.append(String.format(java.util.Locale.US, "1 0 0 1 %.4f %.4f Tm\n[", x[0], y));
+            // ISO 32000-1 §9.4.3: TJ offsets position glyphs in visual order
+            // while the strings remain in logical order for text extraction.
+            for (int i = 0; i < count; i++) {
+                out.append(String.format(java.util.Locale.US, "<%04X>", gids[i]));
+                if (i + 1 < count) {
+                    double adjustment = (x[i] + widths[i] - x[i + 1]) * 1000 / size;
+                    out.append(String.format(java.util.Locale.US, " %.4f ", adjustment));
+                }
+            }
+            out.append("] TJ\n");
+        }
+        return out.append("ET\n").toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII);
     }
 
     /**

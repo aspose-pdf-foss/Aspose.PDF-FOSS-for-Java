@@ -63,7 +63,7 @@ public class ContentStreamBuilder {
     private final Map<String, org.aspose.pdf.engine.pdfobjects.PdfDictionary> extGStateDicts
             = new LinkedHashMap<>();
     /** Alpha value → its already-registered ExtGState resource name (dedup). */
-    private final Map<Double, String> alphaGStates = new LinkedHashMap<>();
+    private final Map<String, String> alphaGStates = new LinkedHashMap<>();
 
     private int fontCounter = 0;
     private int imageCounter = 0;
@@ -115,6 +115,15 @@ public class ContentStreamBuilder {
      */
     public void endText() {
         emit("ET\n");
+    }
+
+    /**
+     * Emits the text rendering mode operator (ISO 32000-1, 9.3.6).
+     *
+     * @param mode PDF text rendering mode
+     */
+    public void setTextRenderingMode(int mode) {
+        emit(mode + " Tr\n");
     }
 
     /**
@@ -561,8 +570,19 @@ public class ContentStreamBuilder {
      * @return the ExtGState resource name (e.g. {@code "GS1"})
      */
     public String registerAlphaGState(double alpha) {
-        double a = Math.max(0.0, Math.min(1.0, alpha));
-        String existing = alphaGStates.get(a);
+        return registerAlphaGState(alpha, alpha);
+    }
+
+    /** Registers separate constant opacity for filling and stroking.
+     * @param fillAlpha fill opacity in [0,1]
+     * @param strokeAlpha stroke opacity in [0,1]
+     * @return the graphics state resource name
+     */
+    public String registerAlphaGState(double fillAlpha, double strokeAlpha) {
+        double fill = Math.max(0.0, Math.min(1.0, fillAlpha));
+        double stroke = Math.max(0.0, Math.min(1.0, strokeAlpha));
+        String key = Double.toHexString(fill) + ":" + Double.toHexString(stroke);
+        String existing = alphaGStates.get(key);
         if (existing != null) {
             return existing;
         }
@@ -571,10 +591,10 @@ public class ContentStreamBuilder {
         org.aspose.pdf.engine.pdfobjects.PdfDictionary gs =
                 new org.aspose.pdf.engine.pdfobjects.PdfDictionary();
         gs.set("Type", org.aspose.pdf.engine.pdfobjects.PdfName.of("ExtGState"));
-        gs.set("ca", new org.aspose.pdf.engine.pdfobjects.PdfFloat(a));
-        gs.set("CA", new org.aspose.pdf.engine.pdfobjects.PdfFloat(a));
+        gs.set("ca", new org.aspose.pdf.engine.pdfobjects.PdfFloat(fill));
+        gs.set("CA", new org.aspose.pdf.engine.pdfobjects.PdfFloat(stroke));
         extGStateDicts.put(name, gs);
-        alphaGStates.put(a, name);
+        alphaGStates.put(key, name);
         return name;
     }
 

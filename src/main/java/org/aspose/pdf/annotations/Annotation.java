@@ -505,30 +505,26 @@ public abstract class Annotation extends org.aspose.pdf.BaseParagraph {
     }
 
     /**
-     * Returns the annotation action collection (/AA entry).
+     * Returns the annotation action collection.
      * <p>
-     * The additional-actions dictionary defines actions to be performed in response
-     * to various trigger events (ISO 32000-1:2008, Section 12.6.3).
+     * The collection includes the primary action and its {@code /Next} chain,
+     * as well as actions in the {@code /AA} dictionary (ISO 32000-1:2008,
+     * Section 12.6.3). Adding an action appends it to the primary chain.
      * </p>
      *
      * @return the annotation action collection; never null
      */
     public AnnotationActionCollection getActions() {
-        AnnotationActionCollection collection = new AnnotationActionCollection();
+        AnnotationActionCollection collection = new AnnotationActionCollection(dict);
         try {
+            Document owner = page != null ? page.getOwningDocument() : null;
             // Primary action (/A) and its chained /Next actions (§12.6.3). A
             // sequence of actions is represented as a linked list through the
             // /Next entry; Aspose flattens that chain into the Actions list, so
             // an annotation with /A → URI(google) → /Next URI(yahoo) yields two
             // entries.
-            PdfBase a = resolveRef(dict.get("A"));
-            if (a instanceof PdfDictionary) {
-                PdfAction action = PdfAction.fromDictionary((PdfDictionary) a, null);
-                while (action != null) {
-                    collection.add(action);
-                    action = action.getNext();
-                }
-            }
+            collectPrimaryActions(dict.get("A"), owner, collection,
+                    java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
             // Additional actions (/AA): one action per trigger event
             // (ISO 32000-1:2008, Table 197/198 — /E, /X, /D, /U, /Fo, /Bl, ...).
             PdfBase aa = resolveRef(dict.get("AA"));
@@ -537,9 +533,9 @@ public abstract class Annotation extends org.aspose.pdf.BaseParagraph {
                 for (PdfName key : aaDict.keySet()) {
                     PdfBase entry = resolveRef(aaDict.get(key));
                     if (entry instanceof PdfDictionary) {
-                        PdfAction action = PdfAction.fromDictionary((PdfDictionary) entry, null);
+                        PdfAction action = PdfAction.fromDictionary((PdfDictionary) entry, owner);
                         if (action != null) {
-                            collection.add(action);
+                            collection.addLoaded(action);
                             // /E (enter), /X (exit), /D (mouse-down) get exposed
                             // through the typed accessors as well.
                             String k = key.getName();
@@ -554,6 +550,23 @@ public abstract class Annotation extends org.aspose.pdf.BaseParagraph {
             LOG.fine(() -> "Failed to read annotation actions: " + e.getMessage());
         }
         return collection;
+    }
+
+    private void collectPrimaryActions(PdfBase value, Document owner,
+                                       AnnotationActionCollection collection,
+                                       java.util.Set<PdfDictionary> seen) throws IOException {
+        value = resolveRef(value);
+        if (value instanceof PdfArray) {
+            PdfArray array = (PdfArray) value;
+            for (int i = 0; i < array.size(); i++) {
+                collectPrimaryActions(array.get(i), owner, collection, seen);
+            }
+        } else if (value instanceof PdfDictionary) {
+            PdfDictionary actionDictionary = (PdfDictionary) value;
+            if (!seen.add(actionDictionary)) return;
+            collection.addLoaded(PdfAction.fromDictionary(actionDictionary, owner));
+            collectPrimaryActions(actionDictionary.get("Next"), owner, collection, seen);
+        }
     }
 
     /**

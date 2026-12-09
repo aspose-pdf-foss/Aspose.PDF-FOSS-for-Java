@@ -10,6 +10,44 @@ public final class HtmlReadOptions {
     private String baseUri;
     private boolean collectUnsupportedCss = true;
     private boolean allowNetwork = false;
+    private org.aspose.pdf.HtmlMediaType mediaType = org.aspose.pdf.HtmlMediaType.Print;
+    private boolean collectPageRules;
+    private double mediaWidth = 612, mediaHeight = 792;
+    private org.aspose.pdf.LoadOptions.ResourceLoadingStrategy resourceLoader;
+
+    /** @return optional loader for external images and stylesheets */
+    public org.aspose.pdf.LoadOptions.ResourceLoadingStrategy getResourceLoader() { return resourceLoader; }
+    /** Sets the optional external-resource loader.
+     * @param value the loader, or null */
+    public void setResourceLoader(org.aspose.pdf.LoadOptions.ResourceLoadingStrategy value) { resourceLoader = value; }
+
+    /** @return whether CSS page rules should be collected */
+    public boolean isCollectPageRules() { return collectPageRules; }
+
+    /** Sets whether CSS page rules should be collected.
+     * @param value true to collect CSS page rules */
+    public void setCollectPageRules(boolean value) { collectPageRules = value; }
+
+    /** @return media used to evaluate page rules */
+    public org.aspose.pdf.HtmlMediaType getMediaType() { return mediaType; }
+
+    /** Sets media used to evaluate page rules.
+     * @param value the media type */
+    public void setMediaType(org.aspose.pdf.HtmlMediaType value) { mediaType = value == null ? org.aspose.pdf.HtmlMediaType.Print : value; }
+
+    /** @return media viewport width in PDF points */
+    public double getMediaWidth() { return mediaWidth; }
+    /** @return media viewport height in PDF points */
+    public double getMediaHeight() { return mediaHeight; }
+    /** Sets the media viewport dimensions in PDF points.
+     * @param width viewport width, finite and positive
+     * @param height viewport height, finite and positive */
+    public void setMediaSize(double width, double height) {
+        if (!Double.isFinite(width) || !Double.isFinite(height) || width <= 0 || height <= 0)
+            throw new IllegalArgumentException("media dimensions must be finite and positive");
+        mediaWidth = width;
+        mediaHeight = height;
+    }
 
     /** @return the base URI used to resolve relative resource references, or null. */
     public String getBaseUri() {

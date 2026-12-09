@@ -61,6 +61,8 @@ public class PdfFileSignature implements AutoCloseable {
      * The facade owns the underlying {@link Document} and will close it on {@link #close()}.
      *
      * @param inputFile path to the PDF file
+     * @throws IllegalArgumentException if {@code inputFile} is null
+     * @throws IllegalStateException if the PDF cannot be opened; the facade becomes unbound
      */
     public PdfFileSignature(String inputFile) {
         bindPdf(inputFile);
@@ -72,11 +74,16 @@ public class PdfFileSignature implements AutoCloseable {
      * @param inputFile path to the PDF file
      */
     public void bindPdf(String inputFile) {
+        if (inputFile == null) {
+            failBinding(new IllegalArgumentException("Input PDF file path must not be null"));
+            throw new IllegalArgumentException("Input PDF file path must not be null");
+        }
         try {
-            this.document = new Document(inputFile);
-            this.ownsDocument = true;
+            Document newDocument = new Document(inputFile);
+            replaceBinding(newDocument, true);
         } catch (Exception e) {
-            LOG.log(Level.WARNING, "Failed to bind PDF from file: " + inputFile, e);
+            failBinding(e);
+            throw new IllegalStateException("Failed to bind PDF from file: " + inputFile, e);
         }
     }
 
@@ -84,13 +91,21 @@ public class PdfFileSignature implements AutoCloseable {
      * Binds a PDF from an input stream.
      *
      * @param inputStream the input stream containing PDF data
+     * @throws IllegalArgumentException if {@code inputStream} is null
+     * @throws IllegalStateException if the stream does not contain a readable PDF;
+     *                               the facade becomes unbound
      */
     public void bindPdf(InputStream inputStream) {
+        if (inputStream == null) {
+            failBinding(new IllegalArgumentException("Input PDF stream must not be null"));
+            throw new IllegalArgumentException("Input PDF stream must not be null");
+        }
         try {
-            this.document = new Document(inputStream);
-            this.ownsDocument = true;
+            Document newDocument = new Document(inputStream);
+            replaceBinding(newDocument, true);
         } catch (Exception e) {
-            LOG.log(Level.WARNING, "Failed to bind PDF from stream", e);
+            failBinding(e);
+            throw new IllegalStateException("Failed to bind PDF from stream", e);
         }
     }
 
@@ -98,14 +113,14 @@ public class PdfFileSignature implements AutoCloseable {
      * Binds an existing {@link Document} to this signature facade.
      *
      * @param document the document to bind
+     * @throws IllegalArgumentException if {@code document} is null; the facade becomes unbound
      */
     public void bindPdf(Document document) {
         if (document == null) {
-            LOG.warning("Cannot bind null document");
-            return;
+            failBinding(new IllegalArgumentException("Document must not be null"));
+            throw new IllegalArgumentException("Document must not be null");
         }
-        this.document = document;
-        this.ownsDocument = false;
+        replaceBinding(document, false);
     }
 
     /**
@@ -468,14 +483,10 @@ public class PdfFileSignature implements AutoCloseable {
      */
     @Override
     public void close() {
-        if (document != null && ownsDocument) {
-            try {
-                document.close();
-            } catch (IOException e) {
-                LOG.log(Level.FINE, "Error closing document", e);
-            }
-        }
+        closeOwnedDocument(document, ownsDocument);
         document = null;
+        ownsDocument = false;
+        signedOutput = null;
     }
 
     /**
@@ -634,6 +645,40 @@ public class PdfFileSignature implements AutoCloseable {
             LOG.log(Level.FINE, "Error checking usage rights", e);
         }
         return false;
+    }
+
+    /** Reports whether the document catalog identifies a DocMDP certification signature.
+     * This inspects the signature structure; it does not verify its cryptographic validity.
+     * @return true if a certification signature is present
+     */
+    public boolean isCertified() {
+        if (document == null) return false;
+        try {
+            PdfDictionary catalog = document.getCatalog();
+            if (catalog == null) return false;
+            PdfBase perms = resolveSignatureObject(catalog.get("Perms"));
+            if (!(perms instanceof PdfDictionary)) return false;
+            PdfBase signature = resolveSignatureObject(((PdfDictionary) perms).get("DocMDP"));
+            if (!(signature instanceof PdfDictionary)) return false;
+            PdfBase references = resolveSignatureObject(((PdfDictionary) signature).get("Reference"));
+            if (!(references instanceof PdfArray)) return false;
+            // ISO 32000-1, 12.8.2.2: certification uses a DocMDP transform.
+            PdfArray array = (PdfArray) references;
+            for (int i = 0; i < array.size(); i++) {
+                PdfBase reference = resolveSignatureObject(array.get(i));
+                if (reference instanceof PdfDictionary
+                        && PdfName.of("DocMDP").equals(resolveSignatureObject(((PdfDictionary) reference).get("TransformMethod")))) {
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            LOG.log(Level.FINE, "Error checking certification signature", e);
+        }
+        return false;
+    }
+
+    private PdfBase resolveSignatureObject(PdfBase object) throws IOException {
+        return object instanceof PdfObjectReference ? ((PdfObjectReference) object).dereference() : object;
     }
 
     /**
@@ -870,14 +915,48 @@ public class PdfFileSignature implements AutoCloseable {
 
     private byte[] readDocumentBytes() {
         try {
-            String sourcePath = document.getSourcePath();
-            if (sourcePath != null) {
-                return Files.readAllBytes(Path.of(sourcePath));
-            }
+            return document.getSourceBytesForVerification();
         } catch (Exception e) {
             LOG.log(Level.FINE, "Error reading document bytes", e);
         }
         return null;
+    }
+
+    /**
+     * Replaces the current binding only after the new document has been opened.
+     * The old document is closed only when this facade owns it.
+     */
+    private void replaceBinding(Document newDocument, boolean newOwnsDocument) {
+        Document oldDocument = this.document;
+        boolean oldOwnsDocument = this.ownsDocument;
+        this.document = newDocument;
+        this.ownsDocument = newOwnsDocument;
+        this.signedOutput = null;
+        if (oldDocument != null && oldDocument != newDocument) {
+            closeOwnedDocument(oldDocument, oldOwnsDocument);
+        }
+    }
+
+    /**
+     * Clears a binding after a failed bind so a caller cannot accidentally
+     * continue verifying the previously bound document.
+     */
+    private void failBinding(Exception failure) {
+        closeOwnedDocument(document, ownsDocument);
+        document = null;
+        ownsDocument = false;
+        signedOutput = null;
+        LOG.log(Level.WARNING, "PdfFileSignature is now unbound after a failed bind", failure);
+    }
+
+    private void closeOwnedDocument(Document candidate, boolean owned) {
+        if (candidate != null && owned) {
+            try {
+                candidate.close();
+            } catch (IOException e) {
+                LOG.log(Level.FINE, "Error closing owned document", e);
+            }
+        }
     }
 
     private String formatPdfDate(Date date) {

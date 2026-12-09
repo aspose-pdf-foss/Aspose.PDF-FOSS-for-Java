@@ -32,10 +32,12 @@ public class Paragraphs implements Iterable<BaseParagraph> {
      * Adds a paragraph to the end of this collection.
      *
      * @param paragraph the paragraph to add; must not be {@code null}
-     * @throws NullPointerException if {@code paragraph} is {@code null}
+     * @throws org.aspose.pdf.exceptions.PdfException if {@code paragraph} is {@code null}
      */
     public void add(BaseParagraph paragraph) {
-        Objects.requireNonNull(paragraph, "paragraph must not be null");
+        if (paragraph == null) {
+            throw new org.aspose.pdf.exceptions.PdfException("paragraph must not be null");
+        }
         items.add(paragraph);
     }
 

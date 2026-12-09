@@ -304,6 +304,53 @@ public class PdfStream extends PdfDictionary {
     }
 
     /**
+     * Verifies that a content stream can be decoded without recovery or a
+     * truncated Flate stream. This conservative check accepts unfiltered or
+     * singly Flate-filtered content; other filter chains are not certified.
+     *
+     * @throws IOException if the stream cannot be verified as complete
+     */
+    public void verifyCompleteContentDecoding() throws IOException {
+        if (pendingDecodedData != null) return;
+        List<PdfName> filters = getFilters();
+        if (filters.isEmpty()) return;
+        if (filters.size() != 1 || !PdfName.FLATE_DECODE.equals(filters.get(0))) {
+            throw new IOException("Cannot verify the complete decoding of this content filter chain");
+        }
+        byte[] raw = encodedData != null ? encodedData : new byte[0];
+        if (decryptor != null && decryptor.isActive()) {
+            raw = decryptor.decrypt(raw, decryptObjNum, decryptGenNum);
+        }
+        if (!isCompleteFlate(raw, false) && !isCompleteFlate(raw, true)) {
+            throw new IOException("Flate content is corrupt, incomplete or has trailing data");
+        }
+    }
+
+    private static boolean isCompleteFlate(byte[] encoded, boolean nowrap) throws IOException {
+        java.util.zip.Inflater inflater = new java.util.zip.Inflater(nowrap);
+        long decoded = 0;
+        long limit = org.aspose.pdf.engine.filter.DecodeLimits.maxDecodedBytes();
+        try {
+            inflater.setInput(encoded);
+            byte[] buffer = new byte[8192];
+            while (!inflater.finished()) {
+                int count;
+                try {
+                    count = inflater.inflate(buffer);
+                } catch (java.util.zip.DataFormatException e) {
+                    return false;
+                }
+                decoded += count;
+                org.aspose.pdf.engine.filter.DecodeLimits.check(decoded, limit, "FlateDecode");
+                if (count == 0 && !inflater.finished()) return false;
+            }
+            return inflater.getRemaining() == 0;
+        } finally {
+            inflater.end();
+        }
+    }
+
+    /**
      * Sets the decryptor for this stream (called by PDFParser for encrypted PDFs).
      *
      * @param decryptor the decryptor
@@ -336,7 +383,7 @@ public class PdfStream extends PdfDictionary {
      * @return the filter names (may be empty)
      */
     public List<PdfName> getFilters() {
-        PdfBase filterObj = get(PdfName.FILTER);
+        PdfBase filterObj = resolveFilterReference(get(PdfName.FILTER));
         if (filterObj == null) {
             return Collections.emptyList();
         }
@@ -347,7 +394,7 @@ public class PdfStream extends PdfDictionary {
             PdfArray arr = (PdfArray) filterObj;
             List<PdfName> result = new ArrayList<>(arr.size());
             for (int i = 0; i < arr.size(); i++) {
-                PdfBase item = arr.get(i);
+                PdfBase item = resolveFilterReference(arr.get(i));
                 if (item instanceof PdfName) {
                     result.add((PdfName) item);
                 }
@@ -355,6 +402,18 @@ public class PdfStream extends PdfDictionary {
             return result;
         }
         return Collections.emptyList();
+    }
+
+    private static PdfBase resolveFilterReference(PdfBase value) {
+        try {
+            for (int i = 0; i < 16 && value instanceof PdfObjectReference; i++) {
+                value = ((PdfObjectReference) value).dereference();
+            }
+            return value instanceof PdfObjectReference ? null : value;
+        } catch (IOException | IllegalStateException e) {
+            LOG.fine(() -> "Cannot resolve stream filter entry: " + e.getMessage());
+            return null;
+        }
     }
 
     /**
@@ -549,19 +608,7 @@ public class PdfStream extends PdfDictionary {
             rewritten.add(PdfName.LZW_DECODE.equals(f) ? PdfName.FLATE_DECODE : f);
         }
         // Mirror the change into /Filter so the declared filter matches the bytes.
-        PdfBase filterObj = get(PdfName.FILTER);
-        if (filterObj instanceof PdfName) {
-            if (PdfName.LZW_DECODE.equals(filterObj)) {
-                set(PdfName.FILTER, PdfName.FLATE_DECODE);
-            }
-        } else if (filterObj instanceof PdfArray) {
-            PdfArray arr = (PdfArray) filterObj;
-            for (int i = 0; i < arr.size(); i++) {
-                if (PdfName.LZW_DECODE.equals(arr.get(i))) {
-                    arr.set(i, PdfName.FLATE_DECODE);
-                }
-            }
-        }
+        setFilters(rewritten);
         return rewritten;
     }
 
@@ -571,7 +618,7 @@ public class PdfStream extends PdfDictionary {
      * If an array, iterates and casts each element.
      */
     private List<PdfDictionary> getDecodeParams() {
-        PdfBase dp = get(PdfName.DECODE_PARMS);
+        PdfBase dp = resolveFilterReference(get(PdfName.DECODE_PARMS));
         if (dp == null) {
             return null;
         }
@@ -582,7 +629,7 @@ public class PdfStream extends PdfDictionary {
             PdfArray arr = (PdfArray) dp;
             List<PdfDictionary> result = new ArrayList<>(arr.size());
             for (int i = 0; i < arr.size(); i++) {
-                PdfBase item = arr.get(i);
+                PdfBase item = resolveFilterReference(arr.get(i));
                 if (item instanceof PdfDictionary) {
                     result.add((PdfDictionary) item);
                 } else {

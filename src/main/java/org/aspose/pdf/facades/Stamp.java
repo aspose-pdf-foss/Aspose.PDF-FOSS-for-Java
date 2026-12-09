@@ -184,12 +184,23 @@ public class Stamp {
      * @param pdfStream the source PDF input stream (must not be null)
      */
     public void bindPdf(InputStream pdfStream) {
+        bindPdf(pdfStream, 1);
+    }
+
+    /**
+     * Binds a page of a PDF stream as the stamp source.
+     * The document is read before this method returns.
+     *
+     * @param pdfStream source PDF stream
+     * @param pageNumber 1-based source page number
+     */
+    public void bindPdf(InputStream pdfStream, int pageNumber) {
         if (pdfStream == null) {
             throw new IllegalArgumentException("pdfStream must not be null");
         }
         try {
             Document doc = new Document(pdfStream);
-            bindPdf(doc, 1);
+            bindPdf(doc, pageNumber);
         } catch (Exception e) {
             throw new IllegalArgumentException("Failed to bind PDF stream: " + e.getMessage(), e);
         }

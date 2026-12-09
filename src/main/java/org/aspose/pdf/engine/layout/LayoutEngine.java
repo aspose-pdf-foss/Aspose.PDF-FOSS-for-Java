@@ -75,7 +75,7 @@ public class LayoutEngine {
     private static final String DEFAULT_FONT = "Helvetica";
 
     /** Default font size when none is specified (or zero). */
-    private static final double DEFAULT_FONT_SIZE = 12.0;
+    private static final double DEFAULT_FONT_SIZE = 10.0;
 
     /** Default cell padding when none is specified. */
     private static final double DEFAULT_CELL_PADDING = 2.0;
@@ -117,6 +117,13 @@ public class LayoutEngine {
      * {@link #layoutTextFragment} after it consumes it for the first line.
      */
     private double inlineFirstLineX = Double.NaN;
+
+    // Parsed once per layout engine; ResourceBuilder still assigns page-local
+    // resource names when a fallback font is used.
+    private final java.util.Map<String, org.aspose.pdf.text.Font> unicodeFallbackFonts = new java.util.HashMap<>();
+    private final java.util.Map<String, org.aspose.pdf.engine.font.ttf.TrueTypeReader> unicodeFallbackReaders = new java.util.HashMap<>();
+    private final java.util.Set<String> unavailableUnicodeFonts = new java.util.HashSet<>();
+
 
     /**
      * Hierarchical heading counters per level (1-based level → 0-based index).
@@ -228,7 +235,7 @@ public class LayoutEngine {
                 pageWidth = 595; // A4 default
                 pageHeight = 842;
             }
-            margins = new MarginInfo(90, 90, 90, 90);
+            margins = new MarginInfo(90, 72, 90, 72);
         }
 
         // Inline-paragraph tracking is page-local: a paragraph cannot trail
@@ -318,6 +325,7 @@ public class LayoutEngine {
         resources.subsetEmbeddedFonts();
 
         PdfDictionary resourcesDict = resources.buildResourcesDictionary();
+        addBuilderGraphicsStates(builder, resourcesDict);
         pageDict.set(PdfName.RESOURCES, resourcesDict);
 
         LOG.fine(() -> "Layout complete: " + contentBytes.length + " bytes of content stream");
@@ -393,7 +401,7 @@ public class LayoutEngine {
                 pageWidth = 595;
                 pageHeight = 842;
             }
-            margins = new MarginInfo(90, 90, 90, 90);
+            margins = new MarginInfo(90, 72, 90, 72);
         }
 
         lastLineBaselineY = Double.NaN;
@@ -435,7 +443,9 @@ public class LayoutEngine {
             }
         }
 
-        return new HeaderFooterOverlay(builder.toByteArray(), resources.buildResourcesDictionary());
+        PdfDictionary resourceDict = resources.buildResourcesDictionary();
+        addBuilderGraphicsStates(builder, resourceDict);
+        return new HeaderFooterOverlay(builder.toByteArray(), resourceDict);
     }
 
     /**
@@ -489,7 +499,7 @@ public class LayoutEngine {
                 pageWidth = 595;
                 pageHeight = 842;
             }
-            margins = new MarginInfo(90, 90, 90, 90);
+            margins = new MarginInfo(90, 72, 90, 72);
         }
 
         lastLineBaselineY = Double.NaN;
@@ -525,7 +535,21 @@ public class LayoutEngine {
             }
         }
 
-        return new HeaderFooterOverlay(builder.toByteArray(), resources.buildResourcesDictionary());
+        PdfDictionary resourceDict = resources.buildResourcesDictionary();
+        addBuilderGraphicsStates(builder, resourceDict);
+        return new HeaderFooterOverlay(builder.toByteArray(), resourceDict);
+    }
+
+    private static void addBuilderGraphicsStates(ContentStreamBuilder builder, PdfDictionary resources) {
+        if (builder.getExtGStateDicts().isEmpty()) return;
+        PdfDictionary states = resources.getDictionary("ExtGState");
+        if (states == null) {
+            states = new PdfDictionary();
+            resources.set("ExtGState", states);
+        }
+        for (java.util.Map.Entry<String, PdfDictionary> entry : builder.getExtGStateDicts().entrySet()) {
+            states.set(entry.getKey(), entry.getValue());
+        }
     }
 
     /**
@@ -544,6 +568,10 @@ public class LayoutEngine {
         }
 
         MarginInfo paraMargin = para.getMargin();
+        // FloatingBox coordinates are already resolved in the page content
+        // area. Its Margin is not an additional paragraph inset; applying it
+        // here doubles page margins for otherwise unpositioned boxes.
+        if (para instanceof FloatingBox) paraMargin = null;
         // When the caller marked this paragraph as inline, snap the cursor
         // back up to the previous paragraph's last baseline so the new
         // content shares a row, and remember the X to resume rendering at.
@@ -586,6 +614,8 @@ public class LayoutEngine {
             height = layoutHtmlFragment((HtmlFragment) para, builder, resources, ctx);
         } else if (para instanceof FloatingBox) {
             height = layoutFloatingBox((FloatingBox) para, builder, resources, ctx);
+        } else if (para instanceof org.aspose.pdf.drawing.Graph) {
+            height = layoutGraph((org.aspose.pdf.drawing.Graph) para, builder, resources, ctx);
         } else if (para instanceof Image) {
             // Image layout is a placeholder for now
             height = layoutImage((Image) para, builder, resources, ctx);
@@ -605,6 +635,98 @@ public class LayoutEngine {
         }
 
         return height;
+    }
+
+    private double layoutGraph(org.aspose.pdf.drawing.Graph graph, ContentStreamBuilder builder,
+                               ResourceBuilder resources, LayoutContext ctx) {
+        double originX = ctx.getCursorX() + graph.getLeft();
+        double originY = ctx.getCursorY() - graph.getHeight() - graph.getTop();
+        if (graph.getBorder() != null) {
+            drawCellBorder(builder, graph.getBorder(), originX, originY + graph.getHeight(),
+                    graph.getWidth(), graph.getHeight());
+        }
+        for (org.aspose.pdf.drawing.Shape shape : graph.getShapes()) {
+            if (shape == null) continue;
+            if (!(shape instanceof org.aspose.pdf.drawing.Rectangle)
+                    && !(shape instanceof org.aspose.pdf.drawing.Line)) {
+                LOG.fine(() -> "Unsupported graph shape: " + shape.getClass().getSimpleName());
+                continue;
+            }
+            // ISO 32000-1, 8.4 and 8.5: each shape has its own graphics state,
+            // path construction, and path-painting operation.
+            builder.saveState();
+            org.aspose.pdf.drawing.GraphInfo info = shape.getGraphInfo();
+            if (info != null) {
+                builder.setLineWidth(info.getLineWidth());
+                Color stroke = info.getColor();
+                if (stroke != null) builder.setRGBStrokeColor(stroke.getR(), stroke.getG(), stroke.getB());
+                Color fill = info.getFillColor();
+                if (fill != null) builder.setRGBFillColor(fill.getR(), fill.getG(), fill.getB());
+                double fillAlpha = fill == null ? 1 : fill.getAlpha();
+                double strokeAlpha = stroke == null ? 1 : stroke.getAlpha();
+                if (fillAlpha < 1 || strokeAlpha < 1) {
+                    // ISO 32000-1, 11.6.4.4: /ca and /CA control nonstroking and stroking alpha independently.
+                    builder.setExtGState(builder.registerAlphaGState(fillAlpha, strokeAlpha));
+                }
+                float[] dash = info.getDashArray();
+                if (dash != null) {
+                    double[] pattern = new double[dash.length];
+                    for (int i = 0; i < dash.length; i++) pattern[i] = dash[i];
+                    builder.setLineDash(pattern, info.getDashPhase());
+                }
+            }
+            if (shape instanceof org.aspose.pdf.drawing.Rectangle) {
+                org.aspose.pdf.drawing.Rectangle rect = (org.aspose.pdf.drawing.Rectangle) shape;
+                double x = originX + rect.getLeft();
+                double y = originY + rect.getBottom();
+                double w = rect.getWidth();
+                double h = rect.getHeight();
+                double radius = Math.max(0, Math.min(rect.getRoundedCornerRadius(), Math.min(w, h) / 2));
+                if (radius == 0) builder.rectangle(x, y, w, h);
+                else roundedRectangle(builder, x, y, w, h, radius);
+            } else {
+                float[] points = ((org.aspose.pdf.drawing.Line) shape).getPositionArray();
+                if (points == null || points.length < 4 || points.length % 2 != 0) {
+                    builder.restoreState();
+                    continue;
+                }
+                builder.moveTo(originX + points[0], originY + points[1]);
+                for (int i = 2; i < points.length; i += 2) {
+                    builder.lineTo(originX + points[i], originY + points[i + 1]);
+                }
+            }
+            if (info != null && info.getFillColor() != null) builder.fillStroke();
+            else builder.stroke();
+            builder.restoreState();
+        }
+        double titleHeight = 0;
+        double savedY = ctx.getCursorY();
+        if (graph.isChangePosition()) ctx.advanceCursor(graph.getHeight());
+        if (graph.getTitle() != null) {
+            double savedX = ctx.getCursorX();
+            ctx.setCursorY(originY);
+            ctx.setCursorX(originX);
+            titleHeight = layoutTextFragment(graph.getTitle(), builder, resources, ctx);
+            ctx.setCursorX(savedX);
+            if (!graph.isChangePosition()) ctx.setCursorY(savedY);
+        }
+        return graph.getHeight() + titleHeight;
+    }
+
+    // ISO 32000-1, 8.5.2: quarter circles are approximated with cubic Bezier curves.
+    private static void roundedRectangle(ContentStreamBuilder b, double x, double y,
+                                         double w, double h, double r) {
+        double k = r * 0.5522847498307936;
+        b.moveTo(x + r, y);
+        b.lineTo(x + w - r, y);
+        b.curveTo(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+        b.lineTo(x + w, y + h - r);
+        b.curveTo(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+        b.lineTo(x + r, y + h);
+        b.curveTo(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+        b.lineTo(x, y + r);
+        b.curveTo(x, y + r - k, x + r - k, y, x + r, y);
+        b.closePath();
     }
 
     /**
@@ -659,11 +781,13 @@ public class LayoutEngine {
         // their own font/size, use the first segment's TextState — the
         // fragment-level state is often a barebones placeholder.
         TextState ts = tf.getTextState();
-        if (!tf.getSegments().isEmpty() && tf.getSegments().get(0).getTextState() != null) {
-            TextState segTs = tf.getSegments().get(0).getTextState();
-            if (segTs.getFontName() != null || segTs.getFontSize() > 0 || segTs.getLineSpacing() > 0) {
-                ts = segTs;
-            }
+        for (TextSegment segment : tf.getSegments()) {
+            if (segment.getText() == null || segment.getText().isEmpty()) continue;
+            TextState segTs = segment.getTextState();
+            if (segTs != null && (segment != tf.getSegments().get(0)
+                    || segTs.getFontName() != null || segTs.getFontSize() > 0
+                    || segTs.getLineSpacing() > 0)) ts = segTs;
+            break;
         }
         String fontName = (ts != null && ts.getFontName() != null) ? ts.getFontName() : DEFAULT_FONT;
         // Apply bold/italic style synthesis for this uniform (single-style) fragment,
@@ -704,8 +828,17 @@ public class LayoutEngine {
         if (fmt != null) {
             firstLineIndent = fmt.getFirstLineIndent();
         }
+        boolean noWrap = fmt != null && fmt.getWrapMode()
+                == org.aspose.pdf.text.TextFormattingOptions.WordWrapMode.NoWrap;
         List<String> lines;
-        if (!Double.isNaN(inlineX) && inlineX < ctx.getContentRight()) {
+        if (noWrap) {
+            // Explicit line breaks still advance the paragraph; only automatic
+            // width-based wrapping is disabled.
+            if (!Double.isNaN(inlineX) && inlineX >= ctx.getContentRight()) {
+                inlineX = Double.NaN;
+            }
+            lines = java.util.Arrays.asList(text.split("\n", -1));
+        } else if (!Double.isNaN(inlineX) && inlineX < ctx.getContentRight()) {
             double firstWidth = Math.max(1, ctx.getContentRight() - inlineX);
             lines = wrapAsymmetric(text, fontName, fontSize, firstWidth, availWidth);
         } else if (firstLineIndent > 0) {
@@ -716,23 +849,24 @@ public class LayoutEngine {
             inlineX = Double.NaN;
             lines = TextLayoutHelper.wrapText(text, fontName, fontSize, availWidth);
         }
-        // Aspose semantics: when LineSpacing is unset (0), use the typographic
-        // default (~font × 1.2). Once explicitly set, Aspose treats the value
-        // as a hint that overrides the default leading floor; empirically
-        // matching the PDFNEWNET_33546 template shows the baseline-to-baseline
-        // distance collapses to {@code fontSize} regardless of the small
-        // value chosen (lineSpacing=2 with fontSize=10 still renders as 10pt
-        // baselines). Use {@code max(lineSpacing, fontSize)} as the leading
-        // so callers can also push lines APART by passing a larger value.
+        // Inline paragraphs add explicit spacing to their font size. Preserve the
+        // established leading for standalone paragraphs and the default when unset.
         double lineHeight;
         if (ts != null && ts.getLineSpacing() > 0) {
-            lineHeight = Math.max(fontSize, ts.getLineSpacing());
+            lineHeight = tf.isInLineParagraph() ? fontSize + ts.getLineSpacing()
+                    : Math.max(fontSize, ts.getLineSpacing());
         } else {
-            lineHeight = TextLayoutHelper.getLineHeight(fontName, fontSize);
+            lineHeight = fontSize;
         }
 
         // Handle foreground color
         Color fgColor = (ts != null) ? ts.getForegroundColor() : null;
+        Color bgColor = (ts != null) ? ts.getBackgroundColor() : null;
+        boolean fragmentBackground = bgColor == null
+                && tf.getInitialTextState().getBackgroundColor() != null;
+        if (fragmentBackground) bgColor = tf.getInitialTextState().getBackgroundColor();
+        boolean blockBackground = fragmentBackground && lines.size() > 1
+                && text.indexOf('\n') < 0 && text.indexOf('\r') < 0;
 
         // Handle horizontal alignment
         HorizontalAlignment align = tf.getHorizontalAlignment();
@@ -775,14 +909,62 @@ public class LayoutEngine {
 
             double baselineY = ctx.getCursorY() - lineHeight;
 
+            if (bgColor != null && bgColor.getAlpha() > 0) {
+                // Automatically wrapped fragment backgrounds cover the block;
+                // explicit line breaks retain separate glyph-sized backgrounds.
+                double top = baselineY + fontSize * 0.8;
+                double bottom = !blockBackground || lineIndex == lines.size() - 1
+                        ? baselineY - fontSize * 0.2 : top - lineHeight;
+                double backgroundX = blockBackground && !inlineFirst ? ctx.getContentLeft() : lineX;
+                double backgroundWidth = blockBackground
+                        ? Math.max(0, ctx.getContentRight() - backgroundX) : lineWidth;
+                builder.saveState();
+                emitColor(bgColor, builder, true);
+                builder.rectangle(backgroundX, bottom,
+                        backgroundWidth, top - bottom);
+                builder.fill();
+                builder.restoreState();
+            }
+
+            if (noWrap) {
+                // Restrict long lines to the paragraph's content area.  The
+                // graphics-state pair scopes the clipping path to this line
+                // (ISO 32000-1:2008, sections 8.4 and 8.5.4).
+                builder.saveState();
+                builder.rectangle(ctx.getContentLeft(), ctx.getContentBottom(),
+                        Math.max(0, availWidth), ctx.getContentTop() - ctx.getContentBottom());
+                builder.clip();
+            }
+            int renderingMode = ts != null && ts.isInvisible() ? 3 : ts != null ? ts.getRenderingMode() : 0;
+            if (renderingMode != 0) builder.saveState();
             builder.beginText();
+            if (renderingMode != 0) builder.setTextRenderingMode(renderingMode);
+            builder.setFont(fontResource, fontSize);
             if (fgColor != null) {
                 emitColor(fgColor, builder, true);
             }
-            builder.setFont(fontResource, fontSize);
             builder.moveText(lineX, baselineY);
-            builder.showText(line);
+            if (fontOverride == null && ts != null && ts.getFont() != null
+                    && !ts.getFont().isEmbedded() && !ts.getFont().hasExplicitEmbeddingChoice()) {
+                showTextWithUnicodeFallback(line, ts.getFont(), fontResource, fontSize, resources, builder);
+            } else {
+                builder.showText(line);
+            }
+            if (renderingMode != 0) builder.setTextRenderingMode(0);
             builder.endText();
+            if (renderingMode != 0) builder.restoreState();
+            if (ts != null && ts.isUnderline() && renderingMode != 3 && lineWidth > 0) {
+                // Underlines are paths, not text operators (ISO 32000-1, 9.4.1).
+                builder.saveState();
+                if (fgColor != null) emitColor(fgColor, builder, true);
+                double thickness = Math.max(0.5, fontSize * 0.05);
+                builder.rectangle(lineX, baselineY - fontSize * 0.1, lineWidth, thickness);
+                builder.fill();
+                builder.restoreState();
+            }
+            if (noWrap) {
+                builder.restoreState();
+            }
 
             localLastBaselineY = baselineY;
             localLastLineRightX = lineX + lineWidth;
@@ -834,6 +1016,8 @@ public class LayoutEngine {
         }
         boolean first = true;
         int style0 = 0;
+        int mode0 = 0;
+        boolean underline0 = false;
         Color color0 = null;
         for (TextSegment seg : tf.getSegments()) {
             if (seg.getText() == null || seg.getText().isEmpty()) {
@@ -841,13 +1025,19 @@ public class LayoutEngine {
             }
             TextState st = seg.getTextState();
             int style = st != null ? st.getFontStyle() : 0;
+            int mode = st != null && st.isInvisible() ? 3 : st != null ? st.getRenderingMode() : 0;
+            boolean underline = st != null && st.isUnderline();
             Color color = st != null ? st.getForegroundColor() : null;
             if (first) {
                 style0 = style;
+                mode0 = mode;
+                underline0 = underline;
                 color0 = color;
                 first = false;
             } else {
                 if (style != style0) return true;
+                if (mode != mode0) return true;
+                if (underline != underline0) return true;
                 if (!java.util.Objects.equals(color, color0)) return true;
             }
         }
@@ -902,6 +1092,8 @@ public class LayoutEngine {
         }
 
         // Second pass: emit one styled run per segment.
+        String markerFontResource = null;
+        double markerFontSize = DEFAULT_FONT_SIZE;
         for (TextSegment seg : tf.getSegments()) {
             String segText = seg.getText();
             if (segText == null || segText.isEmpty()) continue;
@@ -912,17 +1104,31 @@ public class LayoutEngine {
             Color color = st != null ? st.getForegroundColor() : null;
             String styled = applyFontStyle(base, style);
             String fontResource = registerFontResource(st, styled, resources, builder);
+            markerFontResource = fontResource;
+            markerFontSize = size;
 
+            int renderingMode = st != null && st.isInvisible() ? 3 : st != null ? st.getRenderingMode() : 0;
+            if (renderingMode != 0) builder.saveState();
             builder.beginText();
+            if (renderingMode != 0) builder.setTextRenderingMode(renderingMode);
+            builder.setFont(fontResource, size);
             if (color != null) {
                 emitColor(color, builder, true);
             }
-            builder.setFont(fontResource, size);
             builder.moveText(x, baselineY);
             builder.showText(segText);
+            if (renderingMode != 0) builder.setTextRenderingMode(0);
             builder.endText();
-
-            x += TextLayoutHelper.measureTextWidth(segText, styled, size);
+            if (renderingMode != 0) builder.restoreState();
+            double width = TextLayoutHelper.measureTextWidth(segText, styled, size);
+            if (st != null && st.isUnderline() && renderingMode != 3 && width > 0) {
+                builder.saveState();
+                if (color != null) emitColor(color, builder, true);
+                builder.rectangle(x, baselineY - size * 0.1, width, Math.max(0.5, size * 0.05));
+                builder.fill();
+                builder.restoreState();
+            }
+            x += width;
         }
 
         ctx.advanceCursor(lineHeight);
@@ -930,6 +1136,16 @@ public class LayoutEngine {
         lastLineBaselineY = baselineY;
         lastLineRightX = x;
         lastLineHeight = lineHeight;
+        Note endNote = tf.getEndNote();
+        Note footNote = tf.getFootNote();
+        if (markerFontResource != null && (endNote != null || footNote != null)) {
+            boolean isEndnote = endNote != null;
+            Note attached = isEndnote ? endNote : footNote;
+            String marker = resolveNoteMarker(attached, isEndnote);
+            drawSuperscriptMarker(builder, markerFontResource, markerFontSize, x, baselineY, marker);
+            (isEndnote ? pendingEndnotes : pendingFootnotes)
+                    .add(new PendingNote(marker, extractNoteBody(attached)));
+        }
         return lineHeight;
     }
 
@@ -1010,7 +1226,17 @@ public class LayoutEngine {
         if (note == null) return "";
         for (org.aspose.pdf.BaseParagraph p : note.getParagraphs()) {
             if (p instanceof TextFragment) {
-                String t = ((TextFragment) p).getText();
+                TextFragment fragment = (TextFragment) p;
+                String t = fragment.getText();
+                // A fragment assembled from segments can have no top-level text.
+                // Preserve those segments in the note body as in ordinary flow.
+                if ((t == null || t.isEmpty()) && !fragment.getSegments().isEmpty()) {
+                    StringBuilder segmentText = new StringBuilder();
+                    for (TextSegment segment : fragment.getSegments()) {
+                        if (segment.getText() != null) segmentText.append(segment.getText());
+                    }
+                    t = segmentText.toString();
+                }
                 if (t == null || t.isEmpty()) continue;
                 if (sb.length() > 0) sb.append('\n');
                 sb.append(t);
@@ -1220,6 +1446,97 @@ public class LayoutEngine {
     }
 
     /**
+     * Preserve WinAnsi runs and encode other characters as glyph IDs in an
+     * available composite font (ISO 32000-1, 9.7). A single requested font may
+     * not cover every script, so fallback is chosen per code point.
+     */
+    private void showTextWithUnicodeFallback(String text, org.aspose.pdf.text.Font requested,
+                                             String baseResource, double size,
+                                             ResourceBuilder resources, ContentStreamBuilder builder) {
+        boolean needsUnicode = false;
+        for (int i = 0; i < text.length(); i++) {
+            if (ContentStreamBuilder.unicodeToWinAnsi(text.charAt(i)) < 0) {
+                needsUnicode = true;
+                break;
+            }
+        }
+        if (!needsUnicode) {
+            builder.showText(text);
+            return;
+        }
+        String current = baseResource;
+        StringBuilder run = new StringBuilder();
+        for (int i = 0; i < text.length();) {
+            int cp = text.codePointAt(i);
+            String target = baseResource;
+            {
+                org.aspose.pdf.text.Font font = unicodeFontFor(requested, cp);
+                if (font != null) {
+                    String resource = resources.addUnicodeFont(font);
+                    if (resource != null) {
+                        builder.markFontAsType0(resource, resources.getType0Reader(resource));
+                        target = resource;
+                    }
+                }
+            }
+            if (!target.equals(current)) {
+                if (run.length() > 0) builder.showText(run.toString());
+                run.setLength(0);
+                builder.setFont(target, size);
+                current = target;
+            }
+            run.appendCodePoint(cp);
+            i += Character.charCount(cp);
+        }
+        if (run.length() > 0) builder.showText(run.toString());
+    }
+
+    private org.aspose.pdf.text.Font unicodeFontFor(org.aspose.pdf.text.Font requested, int cp) {
+        String key = "requested:" + requested.getName() + ":" + System.identityHashCode(requested);
+        org.aspose.pdf.engine.font.ttf.TrueTypeReader reader = unicodeReader(key, requested.getFontData());
+        if (reader != null && reader.getGlyphId(cp) != 0) return requested;
+        // Use the same system-font approach as TextBuilder, extended with faces
+        // for scripts absent from Arial and Tahoma. Missing OS fonts are skipped.
+        String[] candidates = {"tahoma", "arialuni", "simsun", "malgun", "nirmala",
+                "msyh", "segoeui", "DejaVuSans", "NotoSans", "NotoSans-Regular",
+                "NotoSansCJK-Regular", "NotoSansArabic-Regular", "NotoSansDevanagari-Regular"};
+        for (String candidate : candidates) {
+            byte[] data = org.aspose.pdf.engine.font.ttf.FontDiskLookup.loadByExactBasename(candidate);
+            if (data == null) {
+                data = org.aspose.pdf.engine.font.ttf.FontDiskLookup.loadByExactBasenameRecursive(candidate);
+            }
+            reader = unicodeReader(candidate, data);
+            if (reader != null && reader.getGlyphId(cp) != 0) {
+                org.aspose.pdf.text.Font font = unicodeFallbackFonts.get(candidate);
+                if (font == null) {
+                    font = new org.aspose.pdf.text.Font(candidate);
+                    font.setFontData(data);
+                    unicodeFallbackFonts.put(candidate, font);
+                }
+                return font;
+            }
+        }
+        return null;
+    }
+
+    private org.aspose.pdf.engine.font.ttf.TrueTypeReader unicodeReader(String key, byte[] bytes) {
+        if (unavailableUnicodeFonts.contains(key)) return null;
+        org.aspose.pdf.engine.font.ttf.TrueTypeReader reader = unicodeFallbackReaders.get(key);
+        if (reader != null) return reader;
+        if (bytes != null) {
+            try {
+                reader = new org.aspose.pdf.engine.font.ttf.TrueTypeReader(bytes);
+                unicodeFallbackReaders.put(key, reader);
+                return reader;
+            } catch (java.io.IOException ex) {
+                LOG.fine("Cannot read Unicode font " + key + ": " + ex.getMessage());
+            }
+        }
+        unavailableUnicodeFonts.add(key);
+        return null;
+    }
+
+    /**
      * SimSun-ExtB substitution. When the fragment's text contains
      * supplementary-plane characters (≥ U+10000) and the embedded font is
      * SimSun, return a fresh {@code SimSun-ExtB} Font wrapping the bytes of
@@ -1393,7 +1710,8 @@ public class LayoutEngine {
         // Register font (Type0 embedded path when applicable, Type1 otherwise).
         String fontResource = registerFontResource(ts, fontName, resources, builder);
 
-        double lineHeight = TextLayoutHelper.getLineHeight(fontName, fontSize);
+        // The default heading leading is its font size.
+        double lineHeight = fontSize;
 
         if (!ctx.hasSpace(lineHeight)) {
             LOG.fine("Not enough space for heading; stopping layout");
@@ -1418,6 +1736,24 @@ public class LayoutEngine {
 
         // Measure text width
         double textWidth = TextLayoutHelper.measureTextWidth(displayText, fontName, fontSize);
+
+        // A normal heading follows the same content width as body text. TOC
+        // entries retain their separate leader and destination-number layout.
+        if (!isTocEntry && textWidth > availWidth) {
+            double consumed = 0;
+            for (String line : TextLayoutHelper.wrapText(displayText, fontName, fontSize, availWidth)) {
+                if (!ctx.hasSpace(lineHeight)) break;
+                builder.beginText();
+                if (fgColor != null) emitColor(fgColor, builder, true);
+                builder.setFont(fontResource, fontSize);
+                builder.moveText(lineX, ctx.getCursorY() - lineHeight);
+                builder.showText(line);
+                builder.endText();
+                ctx.advanceCursor(lineHeight);
+                consumed += lineHeight;
+            }
+            return consumed;
+        }
 
         // Render heading text
         builder.beginText();
@@ -1505,7 +1841,7 @@ public class LayoutEngine {
         // Parse column widths. If none are specified, Aspose auto-sizes the table:
         // the number of columns is derived from the widest row (counting colspans)
         // and the available content width is distributed evenly across them.
-        double[] colWidths = parseColumnWidths(table.getColumnWidths());
+        double[] colWidths = parseColumnWidths(table.getColumnWidths(), ctx.getContentRight() - tableX);
         if (colWidths.length == 0) {
             int columnCount = countColumns(table);
             if (columnCount == 0) {
@@ -1751,10 +2087,15 @@ public class LayoutEngine {
         if (plainText.isEmpty()) {
             return 0;
         }
-        // Create a temporary TextFragment from the plain text
+        return layoutTextFragment(htmlAsPlainText(html, plainText), builder, resources, ctx);
+    }
+
+    // Keep the text fallback identical in normal flow and table cells.
+    private TextFragment htmlAsPlainText(HtmlFragment html, String plainText) {
         TextFragment tf = new TextFragment(plainText);
         tf.setHorizontalAlignment(html.getHorizontalAlignment());
-        return layoutTextFragment(tf, builder, resources, ctx);
+        if (html.getTextState() != null) tf.setTextState(html.getTextState());
+        return tf;
     }
 
     /**
@@ -1865,6 +2206,8 @@ public class LayoutEngine {
         // FixWidth/FixHeight is supplied).
         double w = image.getFixWidth() > 0 ? image.getFixWidth() : decoded.width;
         double h = image.getFixHeight() > 0 ? image.getFixHeight() : decoded.height;
+        w *= image.getImageScale();
+        h *= image.getImageScale();
 
         // Determine origin. Inline images sit to the right of the prior
         // paragraph's last baseline (sharing the row); normal-flow images
@@ -1908,6 +2251,7 @@ public class LayoutEngine {
     private double reserveImagePlaceholder(Image image, LayoutContext ctx) {
         double w = image.getFixWidth() > 0 ? image.getFixWidth() : 100;
         double h = image.getFixHeight() > 0 ? image.getFixHeight() : 100;
+        h *= image.getImageScale();
         ctx.advanceCursor(h);
         return h;
     }
@@ -2218,6 +2562,10 @@ public class LayoutEngine {
         }
 
         for (BaseParagraph para : paras) {
+            if (para instanceof HtmlFragment) {
+                HtmlFragment html = (HtmlFragment) para;
+                para = htmlAsPlainText(html, stripHtmlTags(html.getHtmlText()));
+            }
             if (para instanceof TextFragment) {
                 TextFragment tf = (TextFragment) para;
                 TextState ts = tf.getTextState();
@@ -2227,6 +2575,9 @@ public class LayoutEngine {
                 String text = tf.getText();
                 if (text != null && !text.isEmpty()) {
                     List<String> lines = TextLayoutHelper.wrapText(text, fontName, fontSize, innerWidth);
+                    // Honour an explicitly-set line spacing (as the flowing-text path
+                    // does) so a caller asking for iText-style 1.5x leading gets a row
+                    // tall enough; unset (0) keeps the typographic default (~1.2x).
                     double lineHeight = (ts != null && ts.getLineSpacing() > 0)
                             ? Math.max(fontSize, ts.getLineSpacing())
                             : TextLayoutHelper.getLineHeight(fontName, fontSize);
@@ -2256,6 +2607,10 @@ public class LayoutEngine {
         double currentY = y;
 
         for (BaseParagraph para : paras) {
+            if (para instanceof HtmlFragment) {
+                HtmlFragment html = (HtmlFragment) para;
+                para = htmlAsPlainText(html, stripHtmlTags(html.getHtmlText()));
+            }
             if (para instanceof TextFragment) {
                 TextFragment tf = (TextFragment) para;
 
@@ -2363,6 +2718,8 @@ public class LayoutEngine {
         }
         double w = image.getFixWidth() > 0 ? image.getFixWidth() : decoded.width;
         double h = image.getFixHeight() > 0 ? image.getFixHeight() : decoded.height;
+        w *= image.getImageScale();
+        h *= image.getImageScale();
         if (w > maxWidth && w > 0) {
             h *= maxWidth / w;
         }
@@ -2383,6 +2740,8 @@ public class LayoutEngine {
         }
         double w = image.getFixWidth() > 0 ? image.getFixWidth() : decoded.width;
         double h = image.getFixHeight() > 0 ? image.getFixHeight() : decoded.height;
+        w *= image.getImageScale();
+        h *= image.getImageScale();
         if (w > maxWidth && w > 0) {
             h *= maxWidth / w;
             w = maxWidth;
@@ -2530,7 +2889,7 @@ public class LayoutEngine {
         return max;
     }
 
-    private double[] parseColumnWidths(String columnWidths) {
+    private double[] parseColumnWidths(String columnWidths, double availableWidth) {
         if (columnWidths == null || columnWidths.trim().isEmpty()) {
             return new double[0];
         }
@@ -2538,7 +2897,10 @@ public class LayoutEngine {
         double[] widths = new double[parts.length];
         for (int i = 0; i < parts.length; i++) {
             try {
-                widths[i] = Double.parseDouble(parts[i]);
+                String part = parts[i];
+                widths[i] = part.endsWith("%")
+                        ? availableWidth * Double.parseDouble(part.substring(0, part.length() - 1)) / 100.0
+                        : Double.parseDouble(part);
             } catch (NumberFormatException e) {
                 LOG.warning("Invalid column width value: " + parts[i] + "; using 50");
                 widths[i] = 50;

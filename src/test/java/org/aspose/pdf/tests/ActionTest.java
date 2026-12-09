@@ -162,6 +162,21 @@ public class ActionTest {
     }
 
     @Test
+    public void testLaunchActionUnicodeFileSpecificationAndUpdate() {
+        PdfDictionary filespec = new PdfDictionary();
+        filespec.set("F", new PdfString("fallback.doc"));
+        filespec.set("UF", new PdfString("unicode-文件.doc"));
+        PdfDictionary dict = new PdfDictionary();
+        dict.set("S", PdfName.of("Launch"));
+        dict.set("F", filespec);
+        LaunchAction action = new LaunchAction(dict);
+        assertEquals("unicode-文件.doc", action.getFile());
+        action.setFile("replacement.pdf");
+        assertEquals("replacement.pdf", action.getFile());
+        assertEquals("replacement.pdf", dict.getString("F"));
+    }
+
+    @Test
     public void testLaunchActionNewWindow() {
         LaunchAction action = new LaunchAction("file.pdf");
         assertFalse(action.isNewWindow());

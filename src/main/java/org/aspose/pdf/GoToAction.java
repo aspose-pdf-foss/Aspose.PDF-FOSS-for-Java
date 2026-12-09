@@ -75,6 +75,7 @@ public class GoToAction extends PdfAction {
      */
     public GoToAction(PdfDictionary dict, Document doc) throws IOException {
         this.actionDict = dict;
+        this.actionDocument = doc;
         PdfBase d = resolve(dict.get("D"));
         if (d instanceof PdfArray) {
             this.destination = ExplicitDestination.fromPdfArray((PdfArray) d, doc);
@@ -126,6 +127,9 @@ public class GoToAction extends PdfAction {
      * @param dest the destination
      */
     public void setDestination(IAppointment dest) {
+        if (dest != null && !(dest instanceof ExplicitDestination) && !(dest instanceof NamedDestination)) {
+            throw new IllegalArgumentException("A GoTo destination must be an explicit or named destination");
+        }
         this.destination = dest;
         if (dest instanceof ExplicitDestination) {
             actionDict.set(PdfName.of("D"), ((ExplicitDestination) dest).toPdfArray());

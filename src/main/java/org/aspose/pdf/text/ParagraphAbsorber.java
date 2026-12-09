@@ -83,6 +83,15 @@ public class ParagraphAbsorber {
         // 4. Group into lines by Y coordinate
         List<List<TextFragment>> lines = groupByY(positioned);
 
+        // A single aligned prose column can be reconstructed without treating
+        // normal font-relative leading as a paragraph boundary. Keep the
+        // existing path for tables and layouts with multiple text columns.
+        if (isAlignedProse(lines)) {
+            addAlignedProse(lines, markup);
+            pageMarkups.add(markup);
+            return;
+        }
+
         // 5. Group lines into paragraphs, paragraphs into sections
         MarkupSection currentSection = new MarkupSection();
         MarkupParagraph currentPara = new MarkupParagraph();
@@ -180,6 +189,82 @@ public class ParagraphAbsorber {
             lines.add(currentLine);
         }
         return lines;
+    }
+
+    private boolean isAlignedProse(List<List<TextFragment>> lines) {
+        double left = Double.NaN;
+        int visibleLines = 0;
+        int longLines = 0;
+        for (List<TextFragment> line : lines) {
+            TextFragment previous = null;
+            int visibleCharacters = 0;
+            for (TextFragment f : line) {
+                String text = f.getText();
+                if (text == null || text.trim().isEmpty()) continue;
+                visibleCharacters += text.trim().length();
+                if (f.getRotation() != 0 || f.getPosition() == null) return false;
+                double currentSize = f.getTextState().getFontSize();
+                if (!Double.isFinite(currentSize) || currentSize <= 0) return false;
+                if (previous == null) {
+                    double x = f.getPosition().getXIndent();
+                    if (Double.isNaN(left)) left = x;
+                    else if (Math.abs(x - left) > 2.0) return false;
+                    visibleLines++;
+                } else {
+                    double size = previous.getTextState().getFontSize();
+                    if (!Double.isFinite(size) || size <= 0) return false;
+                    if (f.getRectangle().getLLX() - previous.getRectangle().getURX() > size * 3) return false;
+                }
+                previous = f;
+            }
+            if (visibleCharacters >= 40) longLines++;
+        }
+        // Short aligned labels or independent blocks do not establish that
+        // the page is running prose; preserve their existing segmentation.
+        return visibleLines >= 4 && longLines >= 3;
+    }
+
+    private void addAlignedProse(List<List<TextFragment>> lines, PageMarkup markup) {
+        MarkupSection section = new MarkupSection();
+        MarkupParagraph paragraph = new MarkupParagraph();
+        List<TextFragment> previous = null;
+        for (List<TextFragment> line : lines) {
+            TextFragment first = firstVisible(line);
+            if (first == null) {
+                if (!paragraph.getFragments().isEmpty()) section.addParagraph(paragraph);
+                paragraph = new MarkupParagraph();
+                previous = null;
+                continue;
+            }
+            if (previous != null) {
+                double gap = Math.abs(averageY(previous) - averageY(line));
+                double previousSize = firstVisible(previous).getTextState().getFontSize();
+                double currentSize = first.getTextState().getFontSize();
+                boolean fontChange = Math.abs(previousSize - currentSize) > 0.5;
+                double threshold = Math.max(PARAGRAPH_GAP, Math.max(previousSize, currentSize) * 1.35);
+                if (gap > SECTION_GAP) {
+                    section.addParagraph(paragraph);
+                    markup.addSection(section);
+                    section = new MarkupSection();
+                    paragraph = new MarkupParagraph();
+                } else if (fontChange || gap > threshold) {
+                    section.addParagraph(paragraph);
+                    paragraph = new MarkupParagraph();
+                }
+            }
+            paragraph.addLine(line);
+            previous = line;
+        }
+        if (!paragraph.getFragments().isEmpty()) section.addParagraph(paragraph);
+        if (!section.getParagraphs().isEmpty()) markup.addSection(section);
+    }
+
+    private static TextFragment firstVisible(List<TextFragment> line) {
+        for (TextFragment f : line) {
+            String text = f.getText();
+            if (text != null && !text.trim().isEmpty()) return f;
+        }
+        return null;
     }
 
     /**

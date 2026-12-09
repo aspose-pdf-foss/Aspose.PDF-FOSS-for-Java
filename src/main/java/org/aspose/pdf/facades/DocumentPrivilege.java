@@ -219,22 +219,28 @@ public class DocumentPrivilege implements Comparable<Object> {
     }
 
     /**
-     * Returns whether degraded printing is allowed.
+     * Returns whether printing is restricted to degraded quality.
      *
-     * @return true if degraded printing is allowed
+     * @return true if printing is enabled but high-quality printing is disabled
      */
     public boolean isAllowDegradedPrinting() {
-        return (value & ALLOW_DEGRADED_PRINTING) != 0;
+        return isAllowPrint() && (value & ALLOW_DEGRADED_PRINTING) == 0;
     }
 
     /**
-     * Sets whether degraded printing is allowed.
+     * Selects degraded-only printing or, when printing is enabled, high-quality printing.
      *
-     * @param allow true to allow degraded printing
+     * @param allow true to select degraded-only printing; false selects high quality if printing is enabled
      */
     public void setAllowDegradedPrinting(boolean allow) {
-        if (allow) value |= ALLOW_DEGRADED_PRINTING;
-        else value &= ~ALLOW_DEGRADED_PRINTING;
+        if (allow) {
+            value |= ALLOW_PRINT;
+            value &= ~ALLOW_DEGRADED_PRINTING;
+        } else if (isAllowPrint()) {
+            value |= ALLOW_DEGRADED_PRINTING;
+        } else {
+            value &= ~ALLOW_DEGRADED_PRINTING;
+        }
     }
 
     /**
@@ -249,7 +255,7 @@ public class DocumentPrivilege implements Comparable<Object> {
         if (!isAllowPrint()) {
             return 0;
         }
-        return isAllowDegradedPrinting() ? 2 : 1;
+        return (value & ALLOW_DEGRADED_PRINTING) != 0 ? 2 : 1;
     }
 
     /**
@@ -261,16 +267,16 @@ public class DocumentPrivilege implements Comparable<Object> {
         switch (level) {
             case 1:
                 setAllowPrint(true);
-                setAllowDegradedPrinting(false);
+                value &= ~ALLOW_DEGRADED_PRINTING;
                 break;
             case 2:
                 setAllowPrint(true);
-                setAllowDegradedPrinting(true);
+                value |= ALLOW_DEGRADED_PRINTING;
                 break;
             case 0:
             default:
                 setAllowPrint(false);
-                setAllowDegradedPrinting(false);
+                value &= ~ALLOW_DEGRADED_PRINTING;
                 break;
         }
     }

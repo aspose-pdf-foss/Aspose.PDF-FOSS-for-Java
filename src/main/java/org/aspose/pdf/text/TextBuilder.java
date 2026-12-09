@@ -4,6 +4,8 @@ import org.aspose.pdf.Color;
 import org.aspose.pdf.Page;
 import org.aspose.pdf.Resources;
 import org.aspose.pdf.engine.pdfobjects.PdfDictionary;
+import org.aspose.pdf.engine.pdfobjects.PdfArray;
+import org.aspose.pdf.engine.pdfobjects.PdfInteger;
 import org.aspose.pdf.engine.pdfobjects.PdfName;
 import org.aspose.pdf.engine.font.ttf.FontDiskLookup;
 import org.aspose.pdf.engine.font.ttf.TrueTypeReader;
@@ -93,6 +95,21 @@ public class TextBuilder {
      * @throws IllegalArgumentException if fragment is null
      */
     public void appendText(TextFragment fragment) {
+        appendText(fragment, false);
+    }
+
+    /**
+     * Appends text using the supplied position as the PDF text baseline.
+     * This is used by APIs whose coordinates are specified in baseline space.
+     *
+     * @param fragment text to append
+     * @throws IllegalArgumentException if the fragment is null
+     */
+    public void appendTextAtBaseline(TextFragment fragment) {
+        appendText(fragment, true);
+    }
+
+    private void appendText(TextFragment fragment, boolean positionIsBaseline) {
         if (fragment == null) {
             throw new IllegalArgumentException("TextFragment must not be null");
         }
@@ -125,12 +142,11 @@ public class TextBuilder {
         try {
             write(baos, "q\n");
 
-            // Fragment-level background rectangle (covers all segments roughly):
-            // position at fragment Y baseline, width from Standard-14 metrics
-            // when known, height = 1.1 × size (Aspose box: ascender band only).
+            // The fragment's background belongs to its primary segment;
+            // separately styled segments get their own rectangles below.
             if (fragState.getBackgroundColor() != null) {
                 double fragSize = resolveFontSize(fragState);
-                double fragWidth = estimateTextWidth(fragment.getText(),
+                double fragWidth = estimateTextWidth(segments.get(0).getText(),
                         resolveFontName(fragState), fragSize);
                 writeBackgroundRect(baos, fragState.getBackgroundColor(),
                         fragX, fragY, fragWidth, fragSize * 1.1);
@@ -165,6 +181,11 @@ public class TextBuilder {
             double currentLeading = 0;
             int currentRenderingMode = 0;
             double currentTextRise = 0;
+            double cursorX = fragX;
+            double cursorY = fragY;
+            double baselineY = fragY;
+            java.util.List<double[]> underlines = new java.util.ArrayList<>();
+            java.util.List<Color> underlineColors = new java.util.ArrayList<>();
             for (int i = 0; i < segments.size(); i++) {
                 TextSegment seg = segments.get(i);
                 TextState segState = seg.getTextState();
@@ -183,11 +204,8 @@ public class TextBuilder {
                 // first segment use fragment position via Tm, else inherit cursor.
                 Position segPos = seg.getPosition();
                 if (segPos != null) {
-                    write(baos, "1 0 0 1 " + formatNumber(segPos.getXIndent())
-                            + " " + formatNumber(segPos.getYIndent()) + " Tm\n");
-                } else if (i == 0) {
-                    write(baos, "1 0 0 1 " + formatNumber(fragX)
-                            + " " + formatNumber(fragY) + " Tm\n");
+                    cursorX = segPos.getXIndent();
+                    cursorY = segPos.getYIndent();
                 }
 
                 // Sprint 37: route text containing characters outside WinAnsi
@@ -195,16 +213,18 @@ public class TextBuilder {
                 // round-trip through save → reopen → TFA. Falls back to the
                 // existing Type1/WinAnsi path when the system TTF cannot be
                 // located (e.g. font name unknown to the OS).
-                // A caller that assigned an embeddable Font object (setFont with a
-                // font carrying program bytes, marked setEmbedded(true)) wants that
-                // face embedded — register it from the attached bytes as an
+                // Embed an available nonstandard font by default, while respecting
+                // an explicit setEmbedded(false). Register attached bytes as an
                 // Identity-H composite, taking precedence over the name-only path
                 // below (FontTests.AddFont_TextBuilder1/2). TrueType embeds as a
                 // subset; OpenType/CFF ("OTTO") embeds whole (no CFF subsetter).
                 org.aspose.pdf.text.Font attachedFont = segState.getFont() != null
                         ? segState.getFont() : fragState.getFont();
-                boolean embedAttached = attachedFont != null && attachedFont.isEmbedded()
-                        && attachedFont.getFontData() != null && attachedFont.getFontData().length > 0;
+                boolean embedAttached = attachedFont != null
+                        && attachedFont.getFontData() != null && attachedFont.getFontData().length > 0
+                        && (attachedFont.hasExplicitEmbeddingChoice()
+                            ? attachedFont.isEmbedded()
+                            : (!isBuiltinFont(fontName) && attachedFont.hasGlyphs(segText)));
 
                 boolean useType0;
                 String resourceName = null;
@@ -212,6 +232,9 @@ public class TextBuilder {
                     resourceName = registerEmbeddedAttachedFont(fontName, attachedFont);
                 }
                 if (resourceName != null) {
+                    if (!attachedFont.isEmbedded()) {
+                        attachedFont.markAutomaticallyEmbedded();
+                    }
                     useType0 = true; // emit Identity-H CID hex via the attached reader
                 } else {
                     useType0 = requiresType0(segText);
@@ -225,11 +248,21 @@ public class TextBuilder {
                         resourceName = registerFont(fontName);
                     }
                 }
-                String fontKey = (useType0 ? "T0:" : "T1:") + fontName;
+                // Fallback can choose a different resource for adjacent segments
+                // that requested the same family; compare the actual resource.
+                String fontKey = resourceName;
                 if (!fontKey.equals(currentFont) || fontSize != currentSize) {
                     write(baos, "/" + resourceName + " " + formatNumber(fontSize) + " Tf\n");
                     currentFont = fontKey;
                     currentSize = fontSize;
+                }
+                if (segPos != null || i == 0) {
+                    TrueTypeReader reader = useType0 ? type0Readers.get(resourceName) : null;
+                    double descent = !positionIsBaseline && reader != null && reader.getUnitsPerEm() > 0
+                            ? Math.max(0, -reader.getDescender() * fontSize / reader.getUnitsPerEm()) : 0;
+                    baselineY = cursorY + descent;
+                    write(baos, "1 0 0 1 " + formatNumber(cursorX)
+                            + " " + formatNumber(baselineY) + " Tm\n");
                 }
 
                 double charSpacing = segState.getCharacterSpacing();
@@ -256,7 +289,7 @@ public class TextBuilder {
                     currentLeading = textLeading;
                 }
 
-                int renderingMode = segState.getRenderingMode();
+                int renderingMode = segState.isInvisible() ? 3 : segState.getRenderingMode();
                 if (renderingMode != currentRenderingMode) {
                     write(baos, renderingMode + " Tr\n");
                     currentRenderingMode = renderingMode;
@@ -287,8 +320,22 @@ public class TextBuilder {
                 } else {
                     write(baos, "(" + escapePdfString(segText) + ") Tj\n");
                 }
+                double advance = measureAdvance(segText, fontName, fontSize,
+                        useType0 ? type0Readers.get(resourceName) : null,
+                        charSpacing, wordSpacing, horizontalScaling);
+                if (segState.isUnderline() && renderingMode != 3 && advance > 0) {
+                    // ISO 32000-1 §9.4.1: text decoration is a separate path.
+                    underlines.add(new double[]{cursorX, baselineY + textRise - fontSize * 0.19,
+                            advance, Math.max(0.5, fontSize * 0.05)});
+                    underlineColors.add(fg != null ? fg : Color.BLACK);
+                }
+                cursorX += advance;
             }
             write(baos, "ET\n");
+            for (int i = 0; i < underlines.size(); i++) {
+                double[] line = underlines.get(i);
+                writeBackgroundRect(baos, underlineColors.get(i), line[0], line[1], line[2], line[3]);
+            }
             write(baos, "Q\n");
         } catch (IOException e) {
             throw new RuntimeException("Unexpected I/O error building content stream", e);
@@ -296,6 +343,20 @@ public class TextBuilder {
 
         page.appendToContentStream(baos.toByteArray());
         LOG.fine(() -> "Appended text fragment with " + segments.size() + " segment(s)");
+    }
+
+    /** Whether the name identifies one of the standard 14 PDF fonts. */
+    private static boolean isBuiltinFont(String name) {
+        String n = name == null ? "" : name.replace(" ", "").toLowerCase(java.util.Locale.ROOT);
+        switch (n) {
+            case "courier": case "courier-bold": case "courier-oblique": case "courier-boldoblique":
+            case "helvetica": case "helvetica-bold": case "helvetica-oblique": case "helvetica-boldoblique":
+            case "times-roman": case "times-bold": case "times-italic": case "times-bolditalic":
+            case "symbol": case "zapfdingbats":
+                return true;
+            default:
+                return false;
+        }
     }
 
     /**
@@ -598,6 +659,28 @@ public class TextBuilder {
         return estimateTextWidth(text, fontSize);
     }
 
+    private static double measureAdvance(String text, String fontName, double size,
+                                         TrueTypeReader reader, double characterSpacing,
+                                         double wordSpacing, double horizontalScaling) {
+        if (text == null || text.isEmpty()) return 0;
+        double width;
+        if (reader != null && reader.getUnitsPerEm() > 0) {
+            long units = 0;
+            for (int i = 0; i < text.length();) {
+                int cp = text.codePointAt(i);
+                units += reader.getAdvanceWidth(reader.getGlyphId(cp));
+                i += Character.charCount(cp);
+            }
+            width = units * size / reader.getUnitsPerEm();
+        } else {
+            width = estimateTextWidth(text, fontName, size);
+        }
+        int spaces = 0;
+        for (int i = 0; i < text.length(); i++) if (text.charAt(i) == ' ') spaces++;
+        width += text.codePointCount(0, text.length()) * characterSpacing + spaces * wordSpacing;
+        return width * horizontalScaling / 100.0;
+    }
+
     private static double estimateTextWidth(String text, double fontSize) {
         if (text == null || text.isEmpty()) return 0;
         // Average advance ≈ 0.55 em across mixed-width sans-serif text.
@@ -884,6 +967,20 @@ public class TextBuilder {
         fontDict.set(PdfName.of("Subtype"), PdfName.of("Type1"));
         fontDict.set(PdfName.BASE_FONT, PdfName.of(fontName));
         fontDict.set(PdfName.ENCODING, PdfName.of("WinAnsiEncoding"));
+        if (org.aspose.pdf.engine.font.StandardFonts.getWidths(fontName) == null) {
+            // A nonstandard, unembedded Type 1 font needs explicit widths
+            // (ISO 32000-1, 9.6.2). Use the same Helvetica fallback metrics
+            // as text layout; otherwise every character is read as one em
+            // and wrapped replacement lines can appear beyond the page.
+            int[] widths = org.aspose.pdf.engine.font.StandardFonts.getWidths("Helvetica");
+            if (widths != null) {
+                PdfArray widthArray = new PdfArray(widths.length);
+                for (int width : widths) widthArray.add(PdfInteger.valueOf(width));
+                fontDict.set("FirstChar", PdfInteger.valueOf(0));
+                fontDict.set("LastChar", PdfInteger.valueOf(widths.length - 1));
+                fontDict.set("Widths", widthArray);
+            }
+        }
 
         String resourceName = candidateName;
         fontsDict.set(PdfName.of(resourceName), fontDict);
@@ -926,8 +1023,9 @@ public class TextBuilder {
         if (Double.compare(state.getTextLeading(), 0) != 0) {
             sb.append(formatNumber(state.getTextLeading())).append(" TL\n");
         }
-        if (state.getRenderingMode() != 0) {
-            sb.append(state.getRenderingMode()).append(" Tr\n");
+        int renderingMode = state.isInvisible() ? 3 : state.getRenderingMode();
+        if (renderingMode != 0) {
+            sb.append(renderingMode).append(" Tr\n");
         }
         if (Double.compare(state.getTextRise(), 0) != 0) {
             sb.append(formatNumber(state.getTextRise())).append(" Ts\n");

@@ -12,6 +12,26 @@ public final class PageSetup {
     private double marginBottom = 72.0;
     private double marginLeft = 72.0;
     private double marginRight = 72.0;
+    private Double firstPageMarginTop;
+    private Double firstPageMarginBottom;
+
+    /** Sets an optional top margin for the first page.
+     * @param value first-page margin in points, or null to use the regular margin */
+    public void setFirstPageMarginTop(Double value) { firstPageMarginTop = value; }
+
+    /** Sets an optional bottom margin for the first page.
+     * @param value first-page margin in points, or null to use the regular margin */
+    public void setFirstPageMarginBottom(Double value) { firstPageMarginBottom = value; }
+
+    /** Returns the content top for a one-based page number.
+     * @param page one-based page number
+     * @return content top in points */
+    public double getContentTop(int page) { return pageHeight - (page == 1 && firstPageMarginTop != null ? firstPageMarginTop : marginTop); }
+
+    /** Returns the content bottom for a one-based page number.
+     * @param page one-based page number
+     * @return content bottom in points */
+    public double getContentBottom(int page) { return page == 1 && firstPageMarginBottom != null ? firstPageMarginBottom : marginBottom; }
 
     /** Furniture-text token replaced with the CURRENT page number at draw time
      *  (a DOCX {@code PAGE} field). */
@@ -95,6 +115,8 @@ public final class PageSetup {
         this.marginBottom = other.marginBottom;
         this.marginLeft = other.marginLeft;
         this.marginRight = other.marginRight;
+        this.firstPageMarginTop = other.firstPageMarginTop;
+        this.firstPageMarginBottom = other.firstPageMarginBottom;
         this.headerLines.addAll(other.headerLines);
         this.footerLines.addAll(other.footerLines);
         this.headerDistance = other.headerDistance;

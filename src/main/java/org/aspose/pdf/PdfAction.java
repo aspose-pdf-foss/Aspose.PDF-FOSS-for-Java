@@ -15,12 +15,15 @@ import java.util.logging.Logger;
  * {@link UriAction}, {@link NamedAction}.
  * </p>
  */
-public abstract class PdfAction {
+public abstract class PdfAction implements IAppointment {
 
     private static final Logger LOG = Logger.getLogger(PdfAction.class.getName());
 
     /** The underlying action dictionary. */
     protected PdfDictionary actionDict;
+
+    /** Owning document used to resolve destinations in chained actions. */
+    protected Document actionDocument;
 
     /**
      * Returns the underlying action dictionary.
@@ -48,7 +51,7 @@ public abstract class PdfAction {
         if (actionDict == null) return null;
         PdfBase next = resolve(actionDict.get("Next"));
         if (next instanceof PdfDictionary) {
-            return fromDictionary((PdfDictionary) next, null);
+            return fromDictionary((PdfDictionary) next, actionDocument);
         }
         return null;
     }
@@ -63,6 +66,12 @@ public abstract class PdfAction {
      */
     public static PdfAction fromDictionary(PdfDictionary dict, Document doc) throws IOException {
         if (dict == null) return null;
+        PdfAction action = parseDictionary(dict, doc);
+        action.actionDocument = doc;
+        return action;
+    }
+
+    private static PdfAction parseDictionary(PdfDictionary dict, Document doc) throws IOException {
         String type = dict.getNameAsString("S");
         if (type == null) return new GenericAction(dict);
         switch (type) {

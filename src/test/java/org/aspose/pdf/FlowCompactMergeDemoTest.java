@@ -1,27 +1,23 @@
 package org.aspose.pdf;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 
 import org.aspose.pdf.text.Position;
 import org.aspose.pdf.text.TextBuilder;
 import org.aspose.pdf.text.TextFragment;
+import org.aspose.pdf.text.TextFragmentAbsorber;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
- * MANUAL DEMO — merging documents with flow compaction, side by side.
- *
- * <p>Run it and open the two produced PDFs to see the difference:</p>
- * <pre>
- *   cd pdf
- *   mvn -o test -Dtest=FlowCompactMergeDemoTest -DtrimStackTrace=false
- * </pre>
+ * Tests merging documents with and without flow compaction.
  *
  * <p>It builds three one-page documents, each with a short block of text at the
  * TOP of the page and a large empty gap below. Then it merges them two ways:</p>
@@ -33,9 +29,7 @@ import org.junit.jupiter.api.Test;
  *       documents' text up so it flows continuously, removing now-empty pages.</li>
  * </ul>
  *
- * <p>The console prints the output paths and the {@link CompactionResult}
- * (pages before/after, gaps closed, blocks moved) so you can see what happened.
- * Output goes to <code>&lt;repo-root&gt;/flow-compact-demo/</code>.</p>
+ * <p>Both results are saved in a temporary directory and reopened for verification.</p>
  */
 public class FlowCompactMergeDemoTest {
 
@@ -62,7 +56,7 @@ public class FlowCompactMergeDemoTest {
     }
 
     @Test
-    public void mergeWithAndWithoutFlowCompaction() throws IOException {
+    public void mergeWithAndWithoutFlowCompaction(@TempDir Path outDir) throws IOException {
         // 1. Build three small documents, each one page with text only at the top.
         List<Document> sources = new ArrayList<>();
         sources.add(textDoc("Document ONE",
@@ -77,9 +71,6 @@ public class FlowCompactMergeDemoTest {
                 "Third and final document.",
                 "After flow compaction this",
                 "sits below the previous text."));
-
-        Path outDir = Paths.get("..", "flow-compact-demo");
-        Files.createDirectories(outDir);
 
         // 2. PLAIN merge (no flow compaction): one page per source document.
         Document plain = Document.merge(copies(sources), null);
@@ -99,26 +90,7 @@ public class FlowCompactMergeDemoTest {
         Document toReport = Document.merge(copies(sources), null);
         CompactionResult result = toReport.compactFlow(new CompactionOptions());
 
-        System.out.println("========================================================");
-        System.out.println(" FLOW-COMPACT MERGE DEMO");
-        System.out.println("========================================================");
-        System.out.println(" plain merge         : " + plainPages + " pages -> "
-                + plainPath.toAbsolutePath().normalize());
-        System.out.println(" flow-compact merge  : " + compactPages + " pages -> "
-                + compactPath.toAbsolutePath().normalize());
-        System.out.println(" CompactionResult    : " + result);
-        System.out.println("   pagesBefore=" + result.getPagesBefore()
-                + " pagesAfter=" + result.getPagesAfter()
-                + " gapsClosed=" + result.getGapsClosed()
-                + " blocksMoved=" + result.getBlocksMoved());
-        if (!result.getWarnings().isEmpty()) {
-            System.out.println("   warnings=" + result.getWarnings());
-        }
-        System.out.println(" Open both PDFs to compare: plain keeps one page per");
-        System.out.println(" document; flow-compact pulls the text together.");
-        System.out.println("========================================================");
-
-        // Sanity assertions (the demo still self-checks):
+        // Check the generated files and the direct compaction result.
         assertTrue(Files.exists(plainPath) && Files.size(plainPath) > 400, "plain PDF written");
         assertTrue(Files.exists(compactPath) && Files.size(compactPath) > 400, "flow-compact PDF written");
         assertTrue(plainPages == 3, "plain merge keeps one page per source, got " + plainPages);
@@ -126,6 +98,41 @@ public class FlowCompactMergeDemoTest {
                 "flow compaction does not increase page count (" + compactPages + " <= " + plainPages + ")");
         assertTrue(result.getPagesAfter() <= result.getPagesBefore(),
                 "compactFlow pagesAfter <= pagesBefore");
+
+        String[][] expected = {
+            {"Document ONE", "This is the first document.", "It has a few lines of text", "near the top of the page."},
+            {"Document TWO", "The second document follows.", "Its content should flow up", "right after document one."},
+            {"Document THREE", "Third and final document.", "After flow compaction this", "sits below the previous text."}
+        };
+        try (Document savedPlain = new Document(plainPath.toString());
+             Document savedCompact = new Document(compactPath.toString())) {
+            assertEquals(3, savedPlain.getPages().getCount(), "saved plain merge page count");
+            assertEquals(1, savedCompact.getPages().getCount(), "saved compact merge page count");
+            Page compactPage = savedCompact.getPages().get(1);
+            double previousY = Double.POSITIVE_INFINITY;
+            for (int i = 0; i < expected.length; i++) {
+                double plainPreviousY = Double.POSITIVE_INFINITY;
+                for (String line : expected[i]) {
+                    Rectangle plainRect = findLine(savedPlain.getPages().get(i + 1), line);
+                    assertTrue(plainRect.getLLY() < plainPreviousY, "plain text order: " + line);
+                    plainPreviousY = plainRect.getLLY();
+                    Rectangle compactRect = findLine(compactPage, line);
+                    double y = compactRect.getLLY();
+                    assertTrue(y < previousY, "compact text order: " + line);
+                    if (previousY != Double.POSITIVE_INFINITY) {
+                        assertTrue(previousY - y < 100, "unexpected gap before: " + line);
+                    }
+                    previousY = y;
+                }
+            }
+        }
+    }
+
+    private static Rectangle findLine(Page page, String text) throws IOException {
+        TextFragmentAbsorber absorber = new TextFragmentAbsorber(text);
+        page.accept(absorber);
+        assertEquals(1, absorber.getTextFragments().getCount(), "expected text: " + text);
+        return absorber.getTextFragments().get(1).getRectangle();
     }
 
     /** Fresh reloads of the sources — merge() consumes/normalizes them, so each

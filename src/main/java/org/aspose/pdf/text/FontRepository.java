@@ -85,6 +85,7 @@ public final class FontRepository {
         Font font = new Font();
         font.setFontFilePath(fontPath);
         font.setFontData(fontData);
+        assignOpenedFontName(font, fontData);
         if (style != null) {
             // FontStyle maps to font style flags
             LOG.fine(() -> "Opening font with style: " + style);
@@ -101,6 +102,7 @@ public final class FontRepository {
     public static Font openFont(byte[] fontData) {
         Font font = new Font();
         font.setFontData(fontData);
+        assignOpenedFontName(font, fontData);
         return font;
     }
 
@@ -122,12 +124,33 @@ public final class FontRepository {
         int n;
         while ((n = fontStream.read(tmp)) >= 0) buf.write(tmp, 0, n);
         Font font = new Font();
-        font.setFontData(buf.toByteArray());
+        byte[] fontData = buf.toByteArray();
+        font.setFontData(fontData);
+        assignOpenedFontName(font, fontData);
         // The format hint is informational for now — the engine inspects the
         // header bytes to determine actual format on first use.
         if (type != null) {
             LOG.fine(() -> "Opened font of declared type: " + type);
         }
         return font;
+    }
+
+    private static void assignOpenedFontName(Font font, byte[] data) {
+        if (data == null || data.length == 0) {
+            return;
+        }
+        try {
+            java.awt.Font parsed;
+            try {
+                parsed = java.awt.Font.createFont(java.awt.Font.TRUETYPE_FONT,
+                        new java.io.ByteArrayInputStream(data));
+            } catch (java.awt.FontFormatException first) {
+                parsed = java.awt.Font.createFont(java.awt.Font.TYPE1_FONT,
+                        new java.io.ByteArrayInputStream(data));
+            }
+            font.setName(parsed.getFontName(java.util.Locale.ROOT));
+        } catch (java.awt.FontFormatException | java.io.IOException e) {
+            LOG.fine(() -> "Could not read opened font name: " + e.getMessage());
+        }
     }
 }

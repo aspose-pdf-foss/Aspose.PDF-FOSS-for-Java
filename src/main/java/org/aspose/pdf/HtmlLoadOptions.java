@@ -24,6 +24,18 @@ public class HtmlLoadOptions extends LoadOptions {
     /** Whether external http/https resources may be fetched (SDM pipeline). */
     private boolean allowNetworkResources;
 
+    private ResourceLoadingStrategy customLoaderOfExternalResources;
+
+    /** Returns the custom loader for external HTML images and stylesheets.
+     * @return the loader, or null for the default loader */
+    public ResourceLoadingStrategy getCustomLoaderOfExternalResources() { return customLoaderOfExternalResources; }
+
+    /** Sets the custom loader for external HTML images and stylesheets.
+     * Returning a cancelled result requests the default loader. The SDM HTML
+     * pipeline does not currently load fonts referenced by {@code @font-face}.
+     * @param value loader, or null to use the default loader */
+    public void setCustomLoaderOfExternalResources(ResourceLoadingStrategy value) { customLoaderOfExternalResources = value; }
+
     /** Whether to disable font license verifications during loading. */
     private boolean disableFontLicenseVerifications;
 
@@ -41,6 +53,27 @@ public class HtmlLoadOptions extends LoadOptions {
 
     /** Whether all HTML content is laid out on a single (tall) PDF page. */
     private boolean renderToSinglePage;
+
+    /** Whether borders are displayed around HTML form fields. */
+    private boolean showFieldsBorders;
+
+    private boolean priorityCssPageRule;
+
+    /** Returns whether CSS {@code @page} rules override {@link #getPageInfo()}.
+     * @return whether CSS page rules take precedence */
+    public boolean isPriorityCssPageRule() { return priorityCssPageRule; }
+
+    /** Sets whether CSS {@code @page} rules override {@link #getPageInfo()}.
+     * @param value whether CSS page rules take precedence */
+    public void setPriorityCssPageRule(boolean value) { priorityCssPageRule = value; }
+
+    /** Returns whether HTML form field borders are displayed.
+     * @return whether to draw field borders */
+    public boolean isShowFieldsBorders() { return showFieldsBorders; }
+
+    /** Sets whether HTML form field borders are displayed.
+     * @param value whether to draw field borders */
+    public void setShowFieldsBorders(boolean value) { showFieldsBorders = value; }
 
     /**
      * Whether to route HTML loading through the SDM pipeline (IR Stage 4:
@@ -231,8 +264,8 @@ public class HtmlLoadOptions extends LoadOptions {
 
     /**
      * Gets whether all HTML content is laid out on one (tall) PDF page
-     * (Aspose {@code HtmlLoadOptions.IsRenderToSinglePage}). Stored for API
-     * compatibility; the FOSS loader paginates normally.
+     * (Aspose {@code HtmlLoadOptions.IsRenderToSinglePage}). The page height
+     * grows as needed, using PDF user units for pages larger than 14400 points.
      *
      * @return {@code true} if single-page rendering is requested
      */
@@ -242,7 +275,7 @@ public class HtmlLoadOptions extends LoadOptions {
 
     /**
      * Sets whether all HTML content is laid out on one (tall) PDF page.
-     * Stored for API compatibility.
+     * This mode uses the SDM layout pipeline even if the legacy loader was selected.
      *
      * @param renderToSinglePage {@code true} to request single-page rendering
      */

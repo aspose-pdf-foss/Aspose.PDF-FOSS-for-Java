@@ -44,10 +44,9 @@ public class PageInfoTest {
         PageInfo info = new PageInfo();
         MarginInfo margin = info.getMargin();
         assertNotNull(margin);
-        // Aspose-compatible default page margin is 90pt (~1.27 cm) on all sides,
-        // matching Aspose.PDF for .NET PageInfo default. Visual tests rely on this.
-        assertEquals(90, margin.getTop());
-        assertEquals(90, margin.getBottom());
+        // Aspose.PDF for Java defaults: 72pt vertically and 90pt horizontally.
+        assertEquals(72, margin.getTop());
+        assertEquals(72, margin.getBottom());
         assertEquals(90, margin.getLeft());
         assertEquals(90, margin.getRight());
     }

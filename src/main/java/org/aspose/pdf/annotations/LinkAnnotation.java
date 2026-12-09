@@ -45,7 +45,7 @@ public class LinkAnnotation extends Annotation {
     public PdfAction getAction() throws IOException {
         PdfBase a = resolveRef(dict.get("A"));
         if (a instanceof PdfDictionary) {
-            return PdfAction.fromDictionary((PdfDictionary) a, null);
+            return PdfAction.fromDictionary((PdfDictionary) a, page != null ? page.getOwningDocument() : null);
         }
         return null;
     }

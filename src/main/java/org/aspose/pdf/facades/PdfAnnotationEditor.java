@@ -86,6 +86,28 @@ public class PdfAnnotationEditor {
         return true;
     }
 
+    /** Returns annotations of the requested subtypes in an inclusive page range.
+     * @param startPage first 1-based page
+     * @param endPage last 1-based page
+     * @param annotationTypes PDF subtype names; null selects all types
+     * @return matching annotations in page order
+     * @throws IOException if a page or its annotations cannot be read */
+    public java.util.List<Annotation> extractAnnotations(int startPage, int endPage, String[] annotationTypes)
+            throws IOException {
+        if (document == null) throw new IllegalStateException("No PDF document bound");
+        if (startPage < 1 || endPage < startPage) throw new IllegalArgumentException("Invalid page range");
+        Set<String> selected = annotationTypes == null ? null
+                : new HashSet<>(java.util.Arrays.asList(annotationTypes));
+        java.util.List<Annotation> result = new java.util.ArrayList<>();
+        PageCollection pages = document.getPages();
+        for (int page = startPage; page <= endPage && page <= pages.getCount(); page++) {
+            for (Annotation annotation : pages.get(page).getAnnotations()) {
+                if (selected == null || selected.contains(annotation.getSubtype())) result.add(annotation);
+            }
+        }
+        return result;
+    }
+
     /**
      * Flattens all annotations in the document: each annotation that carries a
      * normal appearance stream ({@code /AP /N}) has that appearance burned into
@@ -133,6 +155,27 @@ public class PdfAnnotationEditor {
             return true;
         } catch (Exception e) {
             LOG.log(Level.WARNING, "Failed to delete annotations", e);
+            return false;
+        }
+    }
+
+    /** Deletes annotations whose PDF annotation name matches the supplied name.
+     * @param name annotation name (/NM)
+     * @return true if at least one annotation was removed */
+    public boolean deleteAnnotation(String name) {
+        if (document == null || name == null) return false;
+        boolean removed = false;
+        try {
+            PageCollection pages = document.getPages();
+            for (int p = 1; p <= pages.getCount(); p++) {
+                AnnotationCollection annotations = pages.get(p).getAnnotations();
+                for (int i = annotations.getCount(); i >= 1; i--) {
+                    if (name.equals(annotations.get(i).getName())) { annotations.delete(i); removed = true; }
+                }
+            }
+            return removed;
+        } catch (Exception e) {
+            LOG.log(Level.WARNING, "Failed to delete annotation by name", e);
             return false;
         }
     }

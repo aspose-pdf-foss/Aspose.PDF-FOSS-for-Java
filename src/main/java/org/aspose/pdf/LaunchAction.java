@@ -42,10 +42,23 @@ public class LaunchAction extends PdfAction {
         PdfBase f = resolve(actionDict.get("F"));
         if (f instanceof PdfString) return ((PdfString) f).getString();
         if (f instanceof PdfDictionary) {
+            // ISO 32000-1, 7.11.3: /UF is the Unicode file name and takes
+            // precedence over the platform-independent /F entry when present.
+            String unicode = ((PdfDictionary) f).getString("UF");
+            if (unicode != null) return unicode;
             String nested = ((PdfDictionary) f).getString("F");
             return nested != null ? nested : "";
         }
         return "";
+    }
+
+    /**
+     * Sets the file to launch, replacing the action's file specification.
+     *
+     * @param file the file path
+     */
+    public void setFile(String file) {
+        actionDict.set(PdfName.of("F"), new PdfString(file));
     }
 
     /**

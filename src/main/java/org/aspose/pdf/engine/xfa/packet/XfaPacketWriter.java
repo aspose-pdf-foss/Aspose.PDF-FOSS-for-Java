@@ -51,6 +51,23 @@ public final class XfaPacketWriter {
                 LOG.warning("No XDP document to write back");
                 return;
             }
+            // Single-stream packets are parsed into independent DOM documents.
+            // Merge modified packets back into the XDP before serializing it.
+            org.w3c.dom.Element root = xdp.getDocumentElement();
+            if (root != null) {
+                for (XfaPacket packet : set.all()) {
+                    if (!packet.isDirty() || packet.getDocument() == null
+                            || packet.getDocument().getDocumentElement() == null) continue;
+                    for (org.w3c.dom.Node child = root.getFirstChild(); child != null; child = child.getNextSibling()) {
+                        if (child.getNodeType() != org.w3c.dom.Node.ELEMENT_NODE) continue;
+                        String name = child.getLocalName() != null ? child.getLocalName() : child.getNodeName();
+                        if (packet.getName().equals(name)) {
+                            root.replaceChild(xdp.importNode(packet.getDocument().getDocumentElement(), true), child);
+                            break;
+                        }
+                    }
+                }
+            }
             ((PdfStream) resolved).setDecodedData(serialize(xdp));
         } else if (resolved instanceof PdfArray) {
             writeBackToArray((PdfArray) resolved, set);

@@ -47,12 +47,18 @@ class AnnotationRectValidationTest {
     }
 
     @Test
-    @DisplayName("setRect with negative area (URX < LLX) is rejected")
-    void setRect_negativeArea_throws() throws IOException {
+    @DisplayName("Reversed rectangle coordinates are normalized before annotation validation")
+    void setRect_reversedCoordinates_areNormalized() throws IOException {
         try (Document doc = new Document()) {
             Page page = doc.getPages().add();
-            assertThrows(IllegalArgumentException.class,
-                    () -> new SquareAnnotation(page, new Rectangle(200, 100, 100, 120)));
+            SquareAnnotation annotation = new SquareAnnotation(page, new Rectangle(200, 100, 100, 120));
+            assertEquals(100, annotation.getRect().getLLX(), 1e-6);
+            assertEquals(200, annotation.getRect().getURX(), 1e-6);
+            annotation.setRect(new Rectangle(200, 120, 100, 100));
+            assertEquals(100, annotation.getRect().getLLX(), 1e-6);
+            assertEquals(100, annotation.getRect().getLLY(), 1e-6);
+            assertEquals(200, annotation.getRect().getURX(), 1e-6);
+            assertEquals(120, annotation.getRect().getURY(), 1e-6);
         }
     }
 

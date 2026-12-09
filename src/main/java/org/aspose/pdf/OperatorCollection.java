@@ -3,6 +3,7 @@ package org.aspose.pdf;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.logging.Logger;
 
@@ -18,6 +19,9 @@ public final class OperatorCollection implements Iterable<Operator> {
     private static final Logger LOGGER = Logger.getLogger(OperatorCollection.class.getName());
 
     private final List<Operator> operators;
+    // Text fragments can share a show operator. Retain the chain of internal
+    // replacements so a later fragment still refers to that same operator.
+    private final IdentityHashMap<Operator, Operator> replacements = new IdentityHashMap<>();
 
     /**
      * Optional callback fired when this collection is mutated through a
@@ -35,6 +39,10 @@ public final class OperatorCollection implements Iterable<Operator> {
      * </p>
      */
     private Runnable mutationListener;
+    private final Runnable operatorChangeListener = this::fireMutation;
+    private final IdentityHashMap<Operator, Integer> operatorReferences = new IdentityHashMap<>();
+    private boolean updateSuppressed;
+    private boolean pendingUpdate;
 
     /**
      * Registers a callback invoked after every public 1-based edit of this
@@ -47,8 +55,51 @@ public final class OperatorCollection implements Iterable<Operator> {
     }
 
     private void fireMutation() {
+        if (updateSuppressed) {
+            pendingUpdate = true;
+            return;
+        }
         if (mutationListener != null) {
             mutationListener.run();
+        }
+    }
+
+    /** Defers updating the page contents until {@link #resumeUpdate()} is called. */
+    public void suppressUpdate() { updateSuppressed = true; }
+
+    /** Resumes updating the page contents and flushes pending changes. */
+    public void resumeUpdate() { resumeUpdate(false); }
+
+    /**
+     * Resumes page updates, optionally marking all operators as changed.
+     * @param updateAll whether to invalidate all operators even without recorded changes
+     */
+    public void resumeUpdate(boolean updateAll) {
+        updateSuppressed = false;
+        boolean notify = pendingUpdate || updateAll;
+        pendingUpdate = false;
+        if (notify) fireMutation();
+    }
+
+    boolean hasSuppressedChanges() {
+        return updateSuppressed && pendingUpdate;
+    }
+
+    private void attach(Operator op) {
+        if (op == null) return;
+        int count = operatorReferences.getOrDefault(op, 0);
+        if (count == 0) op.addChangeListener(operatorChangeListener);
+        operatorReferences.put(op, count + 1);
+    }
+
+    private void detach(Operator op) {
+        if (op == null) return;
+        int count = operatorReferences.getOrDefault(op, 0);
+        if (count <= 1) {
+            operatorReferences.remove(op);
+            op.removeChangeListener(operatorChangeListener);
+        } else {
+            operatorReferences.put(op, count - 1);
         }
     }
 
@@ -63,6 +114,9 @@ public final class OperatorCollection implements Iterable<Operator> {
             throw new IllegalArgumentException("Operators list must not be null");
         }
         this.operators = new ArrayList<>(operators);
+        for (Operator operator : this.operators) {
+            if (operator != null) attach(operator);
+        }
     }
 
     /**
@@ -117,12 +171,36 @@ public final class OperatorCollection implements Iterable<Operator> {
         if (op == null) {
             throw new IllegalArgumentException("Operator must not be null");
         }
-        operators.set(index, op);
+        Operator previous = operators.set(index, op);
+        attach(op);
+        detach(previous);
+        if (previous != op) {
+            replacements.remove(op);
+            replacements.put(previous, op);
+        }
+    }
+
+    /**
+     * Finds an operator or its current internally replaced version by identity.
+     *
+     * @param operator original operator reference
+     * @return zero-based index, or -1 if the operator is no longer present
+     */
+    public int indexOfCurrentVersion(Operator operator) {
+        Operator current = operator;
+        for (int steps = 0; current != null && steps <= replacements.size(); steps++) {
+            for (int i = 0; i < operators.size(); i++) {
+                if (operators.get(i) == current) return i;
+            }
+            current = replacements.get(current);
+        }
+        return -1;
     }
 
     /** Engine-side 0-based remove; pair with {@link #getAt(int)}. */
     public void removeAt(int index) {
-        operators.remove(index);
+        Operator removed = operators.remove(index);
+        detach(removed);
     }
 
     /** Engine-side 0-based insert; pair with {@link #getAt(int)}. */
@@ -131,6 +209,7 @@ public final class OperatorCollection implements Iterable<Operator> {
             throw new IllegalArgumentException("Operator must not be null");
         }
         operators.add(index, op);
+        attach(op);
     }
 
     /**
@@ -144,6 +223,7 @@ public final class OperatorCollection implements Iterable<Operator> {
             throw new IllegalArgumentException("Operator must not be null");
         }
         operators.add(op);
+        attach(op);
         fireMutation();
     }
 
@@ -178,7 +258,9 @@ public final class OperatorCollection implements Iterable<Operator> {
             throw new IndexOutOfBoundsException(
                     "Operator index " + index + " out of range [1, " + operators.size() + "]");
         }
-        operators.set(index - 1, op);
+        Operator previous = operators.set(index - 1, op);
+        attach(op);
+        detach(previous);
         fireMutation();
     }
 
@@ -200,6 +282,7 @@ public final class OperatorCollection implements Iterable<Operator> {
                     "Operator insertion index " + index + " out of range [1, " + (operators.size() + 1) + "]");
         }
         operators.add(index - 1, op);
+        attach(op);
         fireMutation();
     }
 
@@ -214,7 +297,8 @@ public final class OperatorCollection implements Iterable<Operator> {
             throw new IndexOutOfBoundsException(
                     "Operator index " + index + " out of range [1, " + operators.size() + "]");
         }
-        operators.remove(index - 1);
+        Operator removed = operators.remove(index - 1);
+        detach(removed);
         fireMutation();
     }
 
@@ -239,7 +323,11 @@ public final class OperatorCollection implements Iterable<Operator> {
         java.util.Set<Operator> deleteSet =
                 java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         deleteSet.addAll(toDelete);
-        operators.removeIf(deleteSet::contains);
+        for (int i = operators.size() - 1; i >= 0; i--) {
+            if (deleteSet.contains(operators.get(i))) {
+                detach(operators.remove(i));
+            }
+        }
         fireMutation();
     }
 
@@ -262,7 +350,11 @@ public final class OperatorCollection implements Iterable<Operator> {
 
     /** Removes every operator from this collection. */
     public void clear() {
+        List<Operator> removed = new ArrayList<>(operators);
         operators.clear();
+        for (Operator op : removed) {
+            detach(op);
+        }
     }
 
     /**

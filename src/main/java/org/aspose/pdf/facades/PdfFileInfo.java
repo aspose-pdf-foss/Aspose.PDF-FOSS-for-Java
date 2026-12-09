@@ -307,6 +307,14 @@ public class PdfFileInfo implements Closeable {
     }
 
     /**
+     * Returns the effective PDF version of the bound document.
+     * @return the version string, or {@code null} if no document is bound
+     */
+    public String getPdfVersion() {
+        return document == null ? null : document.getVersion();
+    }
+
+    /**
      * Returns the document author.
      *
      * @return the author, or {@code null} if unavailable
@@ -466,6 +474,21 @@ public class PdfFileInfo implements Closeable {
     }
 
     /**
+     * Returns the page rotation in degrees.
+     *
+     * @param pageNumber 1-based page index
+     * @return page rotation, or zero if the page is unavailable
+     */
+    public int getPageRotation(int pageNumber) {
+        try {
+            return document == null ? 0 : document.getPages().get(pageNumber).getRotate();
+        } catch (Exception e) {
+            LOG.log(Level.WARNING, "Failed to get page rotation for page " + pageNumber, e);
+            return 0;
+        }
+    }
+
+    /**
      * Returns document permissions as a facade-compatible privilege object.
      *
      * @return current document privilege, or {@code null} if unavailable
@@ -500,7 +523,7 @@ public class PdfFileInfo implements Closeable {
      * </p>
      *
      * @param name  the metadata key (becomes a /Name in /Info)
-     * @param value the metadata value, written as a UTF-8 PDF string
+     * @param value the metadata value, encoded as a PDF text string
      */
     public void setMetaInfo(String name, String value) {
         if (document == null || name == null || name.isEmpty()) {
@@ -513,12 +536,53 @@ public class PdfFileInfo implements Closeable {
                 infoDict.remove(org.aspose.pdf.engine.pdfobjects.PdfName.of(name));
             } else {
                 infoDict.set(org.aspose.pdf.engine.pdfobjects.PdfName.of(name),
-                        new org.aspose.pdf.engine.pdfobjects.PdfString(
-                                value.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                        new org.aspose.pdf.engine.pdfobjects.PdfString(value));
             }
         } catch (Exception e) {
             LOG.log(Level.WARNING, "setMetaInfo('" + name + "') failed", e);
         }
+    }
+
+    /**
+     * Returns a standard or custom document information value.
+     *
+     * @param name information dictionary key
+     * @return the value, or an empty string when absent
+     */
+    public String getMetaInfo(String name) {
+        if (name == null || name.isEmpty()) return "";
+        DocumentInfo info = getInfoSafe();
+        if (info == null) return "";
+        String value = info.getPdfDictionary().getString(name);
+        return value == null ? "" : value;
+    }
+
+    /** Returns custom entries in the PDF information dictionary.
+     * @return a map of custom information names and values; empty when none exist */
+    public java.util.Map<String, String> getHeader() {
+        java.util.Map<String, String> result = new java.util.LinkedHashMap<>();
+        DocumentInfo info = getInfoSafe();
+        if (info == null) return result;
+        java.util.Set<String> standard = new java.util.HashSet<>(java.util.Arrays.asList(
+                "Title", "Author", "Subject", "Keywords", "Creator", "Producer", "CreationDate", "ModDate", "Trapped"));
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary dictionary = info.getPdfDictionary();
+        for (org.aspose.pdf.engine.pdfobjects.PdfName key : dictionary.keySet()) {
+            String name = key.getName();
+            if (!standard.contains(name)) {
+                String value = dictionary.getString(name);
+                if (value != null) result.put(name, value);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Sets the document keywords.
+     *
+     * @param keywords new keywords, or null to remove them
+     */
+    public void setKeywords(String keywords) {
+        setMetaInfo("Keywords", keywords);
     }
 
     /**
@@ -563,12 +627,15 @@ public class PdfFileInfo implements Closeable {
     }
 
     /**
-     * Clears the standard document metadata entries from the bound document.
+     * Clears the document information dictionary, including custom entries.
      */
     public void clearInfo() {
         DocumentInfo info = getInfoSafe();
         if (info != null) {
-            info.clear();
+            org.aspose.pdf.engine.pdfobjects.PdfDictionary dict = info.getPdfDictionary();
+            for (org.aspose.pdf.engine.pdfobjects.PdfName key : new java.util.ArrayList<>(dict.keySet())) {
+                dict.remove(key);
+            }
         }
     }
 

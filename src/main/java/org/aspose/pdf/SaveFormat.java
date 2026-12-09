@@ -10,13 +10,9 @@ public enum SaveFormat {
     Html,
     /** Office Open XML word-processing format ({@code .docx}). */
     DocX,
-    /**
-     * Word 97-2003 request. The FOSS writer has no binary {@code .doc}
-     * serializer &mdash; accepted for API compatibility; produces an OOXML
-     * package (same output as {@link #DocX}).
-     */
+    /** Word 97-2003 binary format; not implemented by the FOSS writer. */
     Doc,
-    /** XML format. */
+    /** XML format; not implemented by the FOSS writer. */
     Xml,
     /**
      * Office Open XML spreadsheet format ({@code .xlsx}). Tables recognised in

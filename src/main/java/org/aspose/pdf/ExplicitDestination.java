@@ -48,6 +48,12 @@ public abstract class ExplicitDestination implements IAppointment {
         this.pageNumber = pageNumber;
     }
 
+    /** Creates a destination from a resolved page or its one-based number. */
+    protected ExplicitDestination(Page page, int pageNumber) {
+        this.page = page;
+        this.pageNumber = page != null ? page.getNumber() : pageNumber;
+    }
+
     /**
      * Returns the target page.
      *
@@ -78,11 +84,20 @@ public abstract class ExplicitDestination implements IAppointment {
      * @throws IOException if resolution fails
      */
     public static ExplicitDestination fromPdfArray(PdfArray arr, Document doc) throws IOException {
-        if (arr == null || arr.size() < 2) return null;
+        if (arr == null || arr.isEmpty()) return null;
 
         PdfBase pageRef = arr.get(0);
         Page page = resolvePageRef(pageRef, doc);
         int pageNum = page != null ? page.getNumber() : extractPageNumber(pageRef);
+
+        // Some legacy named destinations carry just a page selector, with no
+        // view operator (ISO 32000-1 12.3.2.2). Preserve this custom form
+        // instead of discarding it when reopening an existing document.
+        if (arr.size() == 1) {
+            if (!(pageRef instanceof PdfInteger) && page == null) return null;
+            if (pageRef instanceof PdfInteger && ((PdfInteger) pageRef).intValue() < 0) return null;
+            return new CustomExplicitDestination(page, pageNum, arr);
+        }
 
         PdfBase typeObj = arr.get(1);
         String type = typeObj instanceof PdfName ? ((PdfName) typeObj).getName() : "";

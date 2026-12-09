@@ -304,11 +304,12 @@ public class PdfFileSecurity implements Closeable {
     public boolean decryptFile(String password) {
         try {
             Document bound = ensureDocument(password);
-            if (!bound.isEncrypted()) {
-                return true;
+            if (bound.isEncrypted()) {
+                bound.decrypt();
             }
-            bound.decrypt();
-            return true;
+            // Constructors accepting an output destination perform the file
+            // operation there; bindPdf-only callers can still save explicitly.
+            return outputFile == null && outputStream == null || save();
         } catch (Exception e) {
             return handleFailure("decryptFile", e);
         }

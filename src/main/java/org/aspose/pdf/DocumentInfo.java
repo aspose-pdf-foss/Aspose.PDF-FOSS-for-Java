@@ -24,6 +24,7 @@ public class DocumentInfo {
     private static final Logger LOG = Logger.getLogger(DocumentInfo.class.getName());
 
     private final PdfDictionary dict;
+    private TimeZone pendingModTimeZone;
 
     /**
      * Creates a DocumentInfo wrapper around the given /Info dictionary.
@@ -37,6 +38,33 @@ public class DocumentInfo {
         }
         this.dict = infoDict;
         LOG.fine(() -> "DocumentInfo created with " + dict.size() + " entries");
+    }
+
+    /** Returns the value of an information-dictionary entry.
+     * @param key entry name
+     * @return the string value, or null if absent
+     */
+    public String get_Item(String key) {
+        if (key == null) throw new IllegalArgumentException("Key must not be null");
+        return dict.getString(key);
+    }
+
+    /** Sets a custom or standard information-dictionary entry.
+     * @param key entry name
+     * @param value string value, or null to remove the entry
+     */
+    public void set_Item(String key, String value) {
+        if (key == null) throw new IllegalArgumentException("Key must not be null");
+        setStringValue(key, value);
+    }
+
+    /** Tests whether an information-dictionary entry exists.
+     * @param key entry name
+     * @return true when the entry exists
+     */
+    public boolean containsKey(String key) {
+        if (key == null) throw new IllegalArgumentException("Key must not be null");
+        return dict.containsKey(key);
     }
 
     /**
@@ -181,6 +209,7 @@ public class DocumentInfo {
      */
     public void setModDate(Date date) {
         setDateValue("ModDate", date);
+        if (date != null && pendingModTimeZone != null) applyModTimeZone(pendingModTimeZone);
     }
 
     /**
@@ -199,6 +228,50 @@ public class DocumentInfo {
         }
         String dateStr = ((PdfString) obj).getString();
         return parseTimeZone(dateStr);
+    }
+
+    /** Returns the offset recorded in the modification date.
+     * @return the offset in milliseconds, or the system default offset when unavailable
+     */
+    public double getModTimeZone() {
+        PdfBase obj = dict.get("ModDate");
+        if (obj instanceof PdfString) return parseTimeZone(((PdfString) obj).getString()).getRawOffset();
+        return pendingModTimeZone != null ? pendingModTimeZone.getRawOffset() : TimeZone.getDefault().getRawOffset();
+    }
+
+    /** Sets the modification-date time-zone offset in milliseconds.
+     * @param offsetMilliseconds signed offset in milliseconds, in whole minutes
+     */
+    public void setModTimeZone(double offsetMilliseconds) {
+        if (!Double.isFinite(offsetMilliseconds) || offsetMilliseconds != Math.rint(offsetMilliseconds)
+                || Math.abs(offsetMilliseconds) > 24 * 3600000.0 || offsetMilliseconds % 60000 != 0) {
+            throw new IllegalArgumentException("Offset must be a whole number of minutes within 24 hours");
+        }
+        setModTimeZone(new java.util.SimpleTimeZone((int) offsetMilliseconds, "PDF"));
+    }
+
+    /** Sets the offset stored alongside the modification date.
+     * If no modification date has been set yet, the offset is applied when it is set.
+     * @param timeZone time zone whose raw offset is stored in the PDF date
+     */
+    public void setModTimeZone(TimeZone timeZone) {
+        if (timeZone == null) throw new IllegalArgumentException("Time zone must not be null");
+        if (timeZone.getRawOffset() % 60000 != 0) throw new IllegalArgumentException("Offset must be in whole minutes");
+        pendingModTimeZone = (TimeZone) timeZone.clone();
+        applyModTimeZone(pendingModTimeZone);
+    }
+
+    private void applyModTimeZone(TimeZone timeZone) {
+        PdfBase value = dict.get("ModDate");
+        if (!(value instanceof PdfString)) return;
+        String date = ((PdfString) value).getString();
+        int prefix = date.startsWith("D:") ? 2 : 0;
+        if (date.length() < prefix + 14) return;
+        int minutes = timeZone.getRawOffset() / 60000;
+        int magnitude = Math.abs(minutes);
+        // ISO 32000-1, 7.9.4: append the signed hour and minute offset to the PDF date.
+        String suffix = String.format(java.util.Locale.ROOT, "%c%02d'%02d'", minutes < 0 ? '-' : '+', magnitude / 60, magnitude % 60);
+        dict.setString("ModDate", date.substring(0, prefix + 14) + suffix);
     }
 
     /**
@@ -244,7 +317,26 @@ public class DocumentInfo {
         }
         LocalDateTime ldt = ((PdfString) obj).getAsDate();
         if (ldt == null) {
-            return null;
+            // Some producers write a local day/month/year string instead of
+            // the PDF date syntax in ISO 32000-1, 7.9.4. Recover that common
+            // form without changing the interpretation of valid PDF dates.
+            String text = ((PdfString) obj).getString();
+            try {
+                java.time.format.DateTimeFormatter formatter = new java.time.format.DateTimeFormatterBuilder()
+                        .parseCaseInsensitive().appendPattern("d/M/uuuu h:mm:ss a")
+                        .toFormatter(java.util.Locale.ENGLISH)
+                        .withResolverStyle(java.time.format.ResolverStyle.STRICT);
+                ldt = LocalDateTime.parse(text, formatter);
+            } catch (java.time.format.DateTimeParseException ex) {
+                try {
+                    java.time.format.DateTimeFormatter formatter = java.time.format.DateTimeFormatter
+                            .ofPattern("d/M/uuuu", java.util.Locale.ENGLISH)
+                            .withResolverStyle(java.time.format.ResolverStyle.STRICT);
+                    ldt = java.time.LocalDate.parse(text, formatter).atStartOfDay();
+                } catch (java.time.format.DateTimeParseException ignored) {
+                    return null;
+                }
+            }
         }
         return Date.from(ldt.atZone(ZoneId.systemDefault()).toInstant());
     }

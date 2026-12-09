@@ -5,6 +5,7 @@ import java.awt.Composite;
 import java.awt.CompositeContext;
 import java.awt.RenderingHints;
 import java.awt.image.ColorModel;
+import java.awt.image.DirectColorModel;
 import java.awt.image.Raster;
 import java.awt.image.WritableRaster;
 import java.util.logging.Logger;
@@ -14,9 +15,8 @@ import java.util.logging.Logger;
  * <p>
  * Java2D ships only Porter-Duff composites; PDF content (notably Highlight
  * annotation appearance streams, corpus 30894) relies on the Multiply blend
- * mode so the markup darkens the page instead of covering it. Only Multiply
- * is implemented — other separable modes fall back to normal SRC_OVER at the
- * {@link #fillComposite} level.
+ * mode so the markup darkens the page instead of covering it. The standard
+ * separable blend modes are implemented according to ISO 32000-1 Table 136.
  * </p>
  */
 public final class BlendComposite implements Composite {
@@ -49,9 +49,8 @@ public final class BlendComposite implements Composite {
 
     /**
      * Returns a composite for the given /BM name and constant alpha. The
-     * separable modes Multiply, Screen, Overlay, Darken, Lighten and
-     * Difference are blended per §11.3.5.2; any other mode (incl. Normal)
-     * falls back to plain SRC_OVER with the constant alpha. Used both for
+     * standard separable modes are blended per §11.3.5.2; other modes
+     * fall back to plain SRC_OVER with the constant alpha. Used both for
      * direct paint ops and for compositing transparency-group results.
      *
      * @param mode  the blend-mode name from /BM
@@ -86,6 +85,11 @@ public final class BlendComposite implements Composite {
             case "Darken":
             case "Lighten":
             case "Difference":
+            case "ColorDodge":
+            case "ColorBurn":
+            case "HardLight":
+            case "SoftLight":
+            case "Exclusion":
                 return true;
             default:
                 return false;
@@ -99,7 +103,7 @@ public final class BlendComposite implements Composite {
         if (INK_NORMAL.equals(mode)) {
             return new InkNormalContext(alpha);
         }
-        return new SeparableContext(mode, alpha);
+        return new SeparableContext(mode, alpha, srcColorModel, dstColorModel);
     }
 
     /**
@@ -181,31 +185,80 @@ public final class BlendComposite implements Composite {
      */
     private static final class SeparableContext implements CompositeContext {
         private final float alpha;
-        private final String mode;
+        private final int mode;
+        private final boolean packed;
+        private final boolean sourceAlpha;
+        private final boolean destinationAlpha;
 
-        SeparableContext(String mode, float alpha) {
-            this.mode = mode;
+        SeparableContext(String mode, float alpha, ColorModel source, ColorModel destination) {
+            switch (mode) {
+                case "Multiply": this.mode = 1; break;
+                case "Screen": this.mode = 2; break;
+                case "Overlay": this.mode = 3; break;
+                case "Darken": this.mode = 4; break;
+                case "Lighten": this.mode = 5; break;
+                case "Difference": this.mode = 6; break;
+                case "ColorDodge": this.mode = 7; break;
+                case "ColorBurn": this.mode = 8; break;
+                case "HardLight": this.mode = 9; break;
+                case "SoftLight": this.mode = 10; break;
+                case "Exclusion": this.mode = 11; break;
+                default: this.mode = 0; break;
+            }
             this.alpha = alpha;
+            this.packed = isStandardPacked(source) && isStandardPacked(destination);
+            this.sourceAlpha = source.hasAlpha();
+            this.destinationAlpha = destination.hasAlpha();
+        }
+
+        private static boolean isStandardPacked(ColorModel model) {
+            if (!(model instanceof DirectColorModel) || model.isAlphaPremultiplied()) return false;
+            DirectColorModel direct = (DirectColorModel) model;
+            return direct.getTransferType() == java.awt.image.DataBuffer.TYPE_INT
+                    && direct.getRedMask() == 0x00ff0000 && direct.getGreenMask() == 0x0000ff00
+                    && direct.getBlueMask() == 0x000000ff
+                    && (!direct.hasAlpha() || direct.getAlphaMask() == 0xff000000);
         }
 
         /** B(Cb, Cs) per §11.3.5.2, in 0..255 integer space. */
         private int blend(int cb, int cs) {
             switch (mode) {
-                case "Multiply":
+                case 1:
                     return (cs * cb) / 255;
-                case "Screen":
+                case 2:
                     return 255 - ((255 - cs) * (255 - cb)) / 255;
-                case "Overlay":
+                case 3:
                     // HardLight(Cs, Cb): Multiply(2×Cb) below 0.5, Screen above.
                     return cb <= 127
                             ? (2 * cb * cs) / 255
                             : 255 - (2 * (255 - cb) * (255 - cs)) / 255;
-                case "Darken":
+                case 4:
                     return Math.min(cb, cs);
-                case "Lighten":
+                case 5:
                     return Math.max(cb, cs);
-                case "Difference":
+                case 6:
                     return Math.abs(cb - cs);
+                case 7:
+                    return cs == 255 ? 255 : Math.min(255, cb * 255 / (255 - cs));
+                case 8:
+                    return cs == 0 ? 0 : 255 - Math.min(255, (255 - cb) * 255 / cs);
+                case 9:
+                    return cs <= 127 ? (2 * cb * cs) / 255
+                            : 255 - (2 * (255 - cb) * (255 - cs)) / 255;
+                case 10:
+                    // Table 136: SoftLight uses a cubic near black and a
+                    // square-root curve for the upper three quarters.
+                    double backdrop = cb / 255.0;
+                    double source = cs / 255.0;
+                    double d = backdrop <= 0.25
+                            ? ((16 * backdrop - 12) * backdrop + 4) * backdrop
+                            : Math.sqrt(backdrop);
+                    double mixed = source <= 0.5
+                            ? backdrop - (1 - 2 * source) * backdrop * (1 - backdrop)
+                            : backdrop + (2 * source - 1) * (d - backdrop);
+                    return clamp((int) Math.round(mixed * 255));
+                case 11:
+                    return cb + cs - (2 * cb * cs) / 255;
                 default:
                     return cs;
             }
@@ -229,6 +282,11 @@ public final class BlendComposite implements Composite {
             boolean workingSpace =
                     org.aspose.pdf.engine.colorspace.RgbPrintShift.active()
                             && sBands >= 3 && dBands >= 3;
+
+            if (packed && !workingSpace) {
+                composePacked(src, dstIn, dstOut, w, h);
+                return;
+            }
 
             for (int y = 0; y < h; y++) {
                 src.getPixels(src.getMinX(), src.getMinY() + y, w, 1, sp);
@@ -284,6 +342,34 @@ public final class BlendComposite implements Composite {
                     }
                 }
                 dstOut.setPixels(dstOut.getMinX(), dstOut.getMinY() + y, w, 1, dp);
+            }
+        }
+
+        /** Same ISO 32000-1 11.3.3 formula on standard packed RGB rasters. */
+        private void composePacked(Raster src, Raster dstIn, WritableRaster dstOut, int w, int h) {
+            int[] source = new int[w];
+            int[] destination = new int[w];
+            for (int y = 0; y < h; y++) {
+                src.getDataElements(src.getMinX(), src.getMinY() + y, w, 1, source);
+                dstIn.getDataElements(dstIn.getMinX(), dstIn.getMinY() + y, w, 1, destination);
+                for (int x = 0; x < w; x++) {
+                    int s = source[x], d = destination[x];
+                    int sa = sourceAlpha ? s >>> 24 : 255;
+                    float as = (sa / 255f) * alpha;
+                    if (as <= 0f) continue;
+                    float ad = destinationAlpha ? (d >>> 24) / 255f : 1f;
+                    float ao = as + ad * (1 - as);
+                    int result = destinationAlpha ? clamp(Math.round(ao * 255)) << 24 : 0xff000000;
+                    for (int shift = 16; shift >= 0; shift -= 8) {
+                        int cs = (s >>> shift) & 255;
+                        int cb = (d >>> shift) & 255;
+                        int channel = clamp(Math.round((as * (1 - ad) * cs + ad * (1 - as) * cb
+                                + as * ad * blend(cb, cs)) / ao));
+                        result |= channel << shift;
+                    }
+                    destination[x] = result;
+                }
+                dstOut.setDataElements(dstOut.getMinX(), dstOut.getMinY() + y, w, 1, destination);
             }
         }
 

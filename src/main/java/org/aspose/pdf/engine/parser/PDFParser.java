@@ -43,6 +43,9 @@ import java.util.regex.Pattern;
 public final class PDFParser implements Closeable {
 
     private static final Logger LOGGER = Logger.getLogger(PDFParser.class.getName());
+    // ISO 32000-1 Annex C permits reader implementation limits. Bound
+    // recursive descent so unusually deep direct objects fail predictably.
+    private static final int MAX_OBJECT_NESTING = 128;
     private static final Set<String> OPTIONAL_STRING_DICT_KEYS = new HashSet<>(Arrays.asList(
             "Author", "Title", "Subject", "Keywords", "Creator", "Producer"
     ));
@@ -50,6 +53,7 @@ public final class PDFParser implements Closeable {
     private final RandomAccessReader reader;
     private final PDFLexer lexer;
     private final XRefParser xrefParser;
+    private int objectNesting;
 
     private float pdfVersion;
     private PdfDictionary trailer;
@@ -610,6 +614,18 @@ public final class PDFParser implements Closeable {
      * @throws IOException if parsing fails
      */
     public PdfBase parseObjectBody() throws IOException {
+        if (objectNesting >= MAX_OBJECT_NESTING) {
+            throw new IOException("PDF object nesting exceeds " + MAX_OBJECT_NESTING);
+        }
+        objectNesting++;
+        try {
+            return parseObjectBodyInternal();
+        } finally {
+            objectNesting--;
+        }
+    }
+
+    private PdfBase parseObjectBodyInternal() throws IOException {
         PDFLexer.Token token = lexer.peekToken();
 
         switch (token.getType()) {

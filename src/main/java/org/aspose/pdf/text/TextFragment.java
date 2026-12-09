@@ -48,6 +48,7 @@ public class TextFragment extends BaseParagraph {
 
     private String text;
     private final List<TextSegment> segments;
+    private final TextState initialTextState;
     private Position position;
     private Rectangle rectangle;
     private Page page;
@@ -60,6 +61,7 @@ public class TextFragment extends BaseParagraph {
     // pinpoint a sub-phrase's X without re-measuring (which loses per-space word
     // spacing). May be null — callers must fall back to approximation.
     private double[] charXPositions;
+    private double[][] characterInkXBounds;
 
     // Engine font that rendered this fragment's source operator. Used by
     // TextReplaceOptions.AdjustSpaceWidth to measure the exact glyph advance of
@@ -117,6 +119,26 @@ public class TextFragment extends BaseParagraph {
     // callers flip embed/subset flags after setFont and have the final state honoured.
     private org.aspose.pdf.text.Font pendingFont;
     private boolean pendingFontRegistered;
+    // Unicode text for a whole show operator changed before a deferred font
+    // replacement. Its encoded bytes need not equal Unicode character codes.
+    private String replacementOperatorText;
+    // Text-space advance before a partial replacement, used only if a later
+    // font-size change isolates that range from neighboring glyphs.
+    private double originalReplacementAdvance = Double.NaN;
+    private PdfArray replacementTail;
+    private double replacementTailTf;
+    // A search match may span several independently encoded text fragments,
+    // including fragments in different content streams or fonts.
+    private List<TextFragment> replacementSourceParts;
+    private boolean replacementPartsRequireProof;
+
+    void setReplacementPartsRequireProof(boolean value) {
+        replacementPartsRequireProof = value;
+    }
+
+    void setReplacementSourceParts(List<TextFragment> parts) {
+        this.replacementSourceParts = parts;
+    }
     // Existing (originally non-embedded) document font to embed in place on save,
     // scheduled by getFont().setEmbedded(true). Distinct from pendingFont (a
     // setFont replacement): this keeps the font dict/encoding and only injects the
@@ -143,7 +165,9 @@ public class TextFragment extends BaseParagraph {
         this.text = text != null ? text : "";
         this.segments = new ArrayList<>();
         // Create default segment
-        this.segments.add(new TextSegment(this.text));
+        TextSegment initialSegment = new TextSegment(this.text);
+        this.segments.add(initialSegment);
+        this.initialTextState = initialSegment.getTextState();
     }
 
     /**
@@ -196,11 +220,154 @@ public class TextFragment extends BaseParagraph {
                     replaceWithWholeWordsHyphenation(oldText, this.text);
                     return;
                 }
+                if (replacementSourceParts != null && !replacementSourceParts.isEmpty()) {
+                    boolean closeGap = canCloseCompositeReplacementGap(replacementSourceParts, this.text);
+                    if (!replacementPartsRequireProof || closeGap) {
+                        for (int i = 0; i < replacementSourceParts.size(); i++) {
+                            replacementSourceParts.get(i).setText(i == 0 ? this.text : "");
+                        }
+                        if (closeGap) closeCompositeReplacementGap(replacementSourceParts);
+                        return;
+                    }
+                }
                 updateContentStream(oldText, this.text);
             } catch (IOException e) {
                 LOG.warning("Failed to update content stream: " + e.getMessage());
             }
         }
+    }
+
+    private boolean canCloseCompositeReplacementGap(List<TextFragment> parts, String replacement) throws IOException {
+        if (replacement == null || replacement.isEmpty() || parts.size() < 2
+                || (textReplaceOptions != null && textReplaceOptions.getReplaceAdjustmentAction()
+                    != TextReplaceOptions.ReplaceAdjustment.None)) return false;
+        for (int i = 0; i < replacement.length(); i++)
+            if (replacement.charAt(i) < 32 || replacement.charAt(i) > 126) return false;
+        TextFragment first = parts.get(0);
+        if (first.sourceFont == null || !(first.sourceFont instanceof org.aspose.pdf.engine.font.Type0Font)
+                || !"Identity-H".equals(((org.aspose.pdf.engine.font.Type0Font) first.sourceFont).getEncodingName())
+                || first.sourceOperators == null || first.sourceContentStream == null) return false;
+        byte[] replacementCodes = first.encodeReplacementText(replacement).getBytes();
+        if (!replacement.equals(first.sourceFont.decode(replacementCodes))) return false;
+        org.aspose.pdf.engine.font.Type0Font type0 = (org.aspose.pdf.engine.font.Type0Font) first.sourceFont;
+        org.aspose.pdf.engine.font.CIDFont descendant = type0.getDescendantFont();
+        if (descendant == null || !descendant.isType2() || !descendant.hasGlyphOutlines()) return false;
+        for (int i = 0; i < replacementCodes.length; i += 2) {
+            int code = ((replacementCodes[i] & 255) << 8) | (replacementCodes[i + 1] & 255);
+            if (type0.getGlyphIdForCharacterCode(code) == 0) return false;
+        }
+        int previousIndex = -1;
+        for (int i = 0; i < parts.size(); i++) {
+            TextFragment part = parts.get(i);
+            if (part.sourceOperators != first.sourceOperators || part.sourceContentStream != first.sourceContentStream
+                    || part.sourceFont != first.sourceFont || part.sourceOperator == null
+                    || part.sourceOperator != part.lastSourceOperator || !(part.sourceOperator instanceof ShowText)) return false;
+            int current = indexOfByIdentity(first.sourceOperators, part.sourceOperator);
+            if (current <= previousIndex) return false;
+            for (int k = previousIndex + 1; previousIndex >= 0 && k < current; k++) {
+                String name = first.sourceOperators.getAt(k).getName();
+                if ("Tj".equals(name) || "TJ".equals(name) || "'".equals(name) || "\"".equals(name)) return false;
+            }
+            previousIndex = current;
+            byte[] raw = rawOpBytes(first.sourceOperators.getAt(current));
+            if (raw == null || raw.length % 2 != 0) return false;
+            String decoded = part.sourceFont.decode(raw);
+            if (decoded == null || decoded.length() * 2 != raw.length) return false;
+            for (int k = 0; k < raw.length; k += 2) {
+                String glyph = part.sourceFont.decode(new byte[]{raw[k], raw[k + 1]});
+                if (glyph == null || glyph.length() != 1) return false;
+            }
+            int start = part.findBestReplacementStart(decoded, part.getText());
+            if (start < 0) return false;
+            int end = start + part.getText().length();
+            if (i == 0 && end != decoded.length()) return false;
+            if (i > 0 && start != 0) return false;
+            if (i > 0 && i < parts.size() - 1 && end != decoded.length()) return false;
+            if (i == parts.size() - 1 && end >= decoded.length()) return false;
+        }
+        return true;
+    }
+
+    private void closeCompositeReplacementGap(List<TextFragment> parts) throws IOException {
+        TextFragment first = parts.get(0), last = parts.get(parts.size() - 1);
+        OperatorCollection ops = first.sourceOperators;
+        int firstIndex = indexOfByIdentity(ops, first.sourceOperator);
+        int lastIndex = indexOfByIdentity(ops, last.sourceOperator);
+        if (firstIndex < 0 || lastIndex <= firstIndex) return;
+        int matrixIndex = -1;
+        for (int i = lastIndex - 1; i >= 0; i--) {
+            Operator op = ops.getAt(i);
+            if (op instanceof org.aspose.pdf.operators.SetTextMatrix) { matrixIndex = i; break; }
+            String name = op.getName();
+            if (!"Tc".equals(name) && !"Tw".equals(name) && !"Tf".equals(name)
+                    && !"Tz".equals(name) && !"Ts".equals(name) && !"Tr".equals(name)) return;
+        }
+        if (matrixIndex < 0) return;
+        org.aspose.pdf.Matrix matrix = ((org.aspose.pdf.operators.SetTextMatrix) ops.getAt(matrixIndex)).getMatrix();
+        if (Math.abs(matrix.getA() - 1) > 1e-8 || Math.abs(matrix.getB()) > 1e-8
+                || Math.abs(matrix.getC()) > 1e-8 || Math.abs(matrix.getD() - 1) > 1e-8) return;
+        TextFragment firstFound = null, lastFound = null;
+        for (TextFragment f : new TextExtractor(page.getOwningDocument() == null
+                ? null : page.getOwningDocument().getParser()).extract(page)) {
+            if (f.getSourceContentStream() != first.sourceContentStream) continue;
+            if (f.getSourceOperatorIndex() == firstIndex && f.getLastSourceOperatorIndex() == firstIndex) firstFound = f;
+            if (f.getSourceOperatorIndex() == lastIndex && f.getLastSourceOperatorIndex() == lastIndex) lastFound = f;
+        }
+        if (firstFound == null || lastFound == null || firstFound.getRotation() != 0 || lastFound.getRotation() != 0
+                || firstFound.getPosition() == null || lastFound.getPosition() == null
+                || Math.abs(firstFound.getPosition().getYIndent() - lastFound.getPosition().getYIndent()) > 0.01
+                || Math.abs(lastFound.getPosition().getXIndent() - matrix.getE()) > 0.01
+                || Math.abs(lastFound.getPosition().getYIndent() - matrix.getF()) > 0.01) return;
+        byte[] raw = rawOpBytes(ops.getAt(firstIndex));
+        if (raw == null || raw.length % 2 != 0 || firstFound.getSourceFont() == null) return;
+        double advance = 0;
+        for (int i = 0; i < raw.length; i += 2) {
+            int code = ((raw[i] & 255) << 8) | (raw[i + 1] & 255);
+            advance += firstFound.getSourceFont().getWidth(code) * firstFound.getSourceFont().getWidthUnitScale()
+                    * firstFound.getSourceTfSize() + firstFound.getTextState().getCharacterSpacing();
+        }
+        if (Math.abs(advance - firstFound.getRectangle().getWidth()) > 0.01) return;
+        double shift = firstFound.getRectangle().getURX() - lastFound.getRectangle().getLLX();
+        if (!Double.isFinite(shift)) return;
+        // A later relative line move would inherit a shifted line matrix. Only
+        // edit when the current line ends with an absolute reset or ET.
+        int safeEnd = -1;
+        for (int i = lastIndex + 1; i < ops.size(); i++) {
+            Operator op = ops.getAt(i);
+            String name = op.getName();
+            if ("ET".equals(name)) { safeEnd = i; break; }
+            if (op instanceof org.aspose.pdf.operators.SetTextMatrix) {
+                org.aspose.pdf.Matrix m = ((org.aspose.pdf.operators.SetTextMatrix) op).getMatrix();
+                if (Math.abs(m.getF() - matrix.getF()) > 0.01) { safeEnd = i; break; }
+                if (Math.abs(m.getA() - matrix.getA()) > 1e-8 || Math.abs(m.getB() - matrix.getB()) > 1e-8
+                        || Math.abs(m.getC() - matrix.getC()) > 1e-8 || Math.abs(m.getD() - matrix.getD()) > 1e-8) return;
+            } else if (op instanceof org.aspose.pdf.operators.MoveTextPosition) {
+                if (Math.abs(((org.aspose.pdf.operators.MoveTextPosition) op).getY()) > 1e-8) return;
+            } else if (!"Tc".equals(name) && !"Tw".equals(name) && !"Tf".equals(name)
+                    && !"Tz".equals(name) && !"Ts".equals(name) && !"Tr".equals(name)
+                    && !"Tj".equals(name) && !"TJ".equals(name)) return;
+        }
+        if (safeEnd < 0) return;
+        ops.setAt(matrixIndex, new org.aspose.pdf.operators.SetTextMatrix(new org.aspose.pdf.Matrix(
+                matrix.getA(), matrix.getB(), matrix.getC(), matrix.getD(), matrix.getE() + shift, matrix.getF())));
+        for (int i = lastIndex + 1; i < safeEnd; i++) {
+            Operator op = ops.getAt(i);
+            String name = op.getName();
+            if (op instanceof org.aspose.pdf.operators.SetTextMatrix) {
+                org.aspose.pdf.Matrix m = ((org.aspose.pdf.operators.SetTextMatrix) op).getMatrix();
+                if (Math.abs(m.getF() - matrix.getF()) > 0.01 || Math.abs(m.getA() - matrix.getA()) > 1e-8
+                        || Math.abs(m.getB() - matrix.getB()) > 1e-8 || Math.abs(m.getC() - matrix.getC()) > 1e-8
+                        || Math.abs(m.getD() - matrix.getD()) > 1e-8) break;
+                ops.setAt(i, new org.aspose.pdf.operators.SetTextMatrix(new org.aspose.pdf.Matrix(
+                        m.getA(), m.getB(), m.getC(), m.getD(), m.getE() + shift, m.getF())));
+            } else if (op instanceof org.aspose.pdf.operators.MoveTextPosition) {
+                if (Math.abs(((org.aspose.pdf.operators.MoveTextPosition) op).getY()) > 1e-8) break;
+            } else if (!"Tc".equals(name) && !"Tw".equals(name) && !"Tf".equals(name)
+                    && !"Tz".equals(name) && !"Ts".equals(name) && !"Tr".equals(name)
+                    && !"Tj".equals(name) && !"TJ".equals(name)) break;
+        }
+        first.sourceContentStream.setDecodedData(serializeOperators(ops));
+        if (page.getOwningDocument() != null) page.getOwningDocument().requestFullRewrite();
     }
 
     private void syncPrimarySegmentText(String value) {
@@ -218,7 +385,13 @@ public class TextFragment extends BaseParagraph {
     }
 
     private void replaceWithWholeWordsHyphenation(String oldText, String newText) throws IOException {
-        updateContentStream(oldText, "");
+        if (replacementSourceParts != null && !replacementSourceParts.isEmpty()) {
+            for (TextFragment part : replacementSourceParts) {
+                part.setText("");
+            }
+        } else {
+            updateContentStream(oldText, "");
+        }
         appendWrappedParagraph(newText);
     }
 
@@ -245,21 +418,41 @@ public class TextFragment extends BaseParagraph {
             availableWidth = 180.0;
         }
 
+        final double layoutWidth = availableWidth;
+        final double layoutX = startX;
+        final double layoutY = startY;
+        final Rectangle layoutSourceRect = sourceRect;
+        List<TextFragment> syntheticLines = createWrappedLines(newText, layoutX, layoutY,
+                layoutWidth, layoutSourceRect);
+        page.addSyntheticTextFragments(syntheticLines);
+        // The caller can change font or size after setText(). Recalculate once
+        // at save time using the final shared TextState, before writing lines.
+        page.addSyntheticTextRefresher(() -> page.replaceSyntheticTextFragments(syntheticLines,
+                createWrappedLines(newText, layoutX, layoutY, layoutWidth, layoutSourceRect)));
+    }
+
+    private List<TextFragment> createWrappedLines(String newText, double startX, double startY,
+                                                   double availableWidth, Rectangle sourceRect) {
         TextState sourceState = getTextState();
         String layoutFont = normalizeLayoutFont(sourceState != null ? sourceState.getFontName() : null);
         double fontSize = sourceState != null && sourceState.getFontSize() > 0
                 ? sourceState.getFontSize() : 12.0;
-        double lineSpacing = 1.21325;
-
         List<String> lines = TextLayoutHelper.wrapText(newText, layoutFont, fontSize, availableWidth);
         double currentY = startY;
-        double lineHeight = fontSize * lineSpacing;
+        double lineHeight = TextLayoutHelper.getLineHeight(layoutFont, fontSize);
         List<TextFragment> syntheticLines = new ArrayList<>();
         double widthScale = sourceRect != null && availableWidth > sourceRect.getWidth() * 2.0 ? 0.81 : 0.95;
         for (String line : lines) {
             TextFragment lineFragment = new TextFragment(line);
-            lineFragment.getTextState().setFontName(layoutFont);
-            lineFragment.getTextState().setFontSize(fontSize);
+            // Callers may set the replacement's font, size or color after
+            // setText(). Keep the pending lines tied to that same state until
+            // they are written during save.
+            if (sourceState != null) {
+                lineFragment.setTextState(sourceState);
+            } else {
+                lineFragment.getTextState().setFontName(layoutFont);
+                lineFragment.getTextState().setFontSize(fontSize);
+            }
             lineFragment.setPosition(new Position(startX, currentY));
             double lineWidth = TextLayoutHelper.measureTextWidth(line, layoutFont, fontSize);
             Rectangle lineRect = new Rectangle(startX, currentY,
@@ -269,7 +462,7 @@ public class TextFragment extends BaseParagraph {
             syntheticLines.add(lineFragment);
             currentY -= lineHeight;
         }
-        page.addSyntheticTextFragments(syntheticLines);
+        return syntheticLines;
     }
 
     private double computeAvailableReplacementWidth() throws IOException {
@@ -287,7 +480,8 @@ public class TextFragment extends BaseParagraph {
                 .extract(page);
         for (TextFragment candidate : pageFragments) {
             Rectangle candidateRect = candidate.getRectangle();
-            if (candidateRect == null) {
+            if (candidateRect == null || candidate.getText() == null
+                    || candidate.getText().trim().isEmpty()) {
                 continue;
             }
             if (candidateRect.getLLX() <= sourceRect.getURX() + 1.0) {
@@ -303,12 +497,15 @@ public class TextFragment extends BaseParagraph {
             bestWidth = Math.min(bestWidth, candidateRect.getLLX() - startX);
         }
         if (!foundRightNeighbor) {
-            double fallbackWidth = sourceRect.getWidth() * 2.15;
-            if (pageWidth > 0) {
-                bestWidth = Math.min(pageWidth, fallbackWidth);
-            } else {
-                bestWidth = fallbackWidth;
-            }
+            // In an otherwise empty line the original placeholder's width
+            // is not a paragraph boundary. Use the remaining page width,
+            // reserving a right margin comparable to the left inset when
+            // there is room for it. Whitespace-only fragments are not
+            // obstacles and do not define a column edge.
+            double left = page.getRect() == null ? 0 : page.getRect().getLLX();
+            double leftInset = Math.max(0, startX - left);
+            double rightMargin = leftInset < pageWidth ? leftInset : 0;
+            bestWidth = Math.max(0, pageWidth - rightMargin);
         }
         return bestWidth;
     }
@@ -352,35 +549,92 @@ public class TextFragment extends BaseParagraph {
         // doesn't leave us pointing at the wrong op.
         if (sourceOperator != null) {
             int refreshed = indexOfByIdentity(ops, sourceOperator);
-            if (refreshed >= 0) {
-                sourceOperatorIndex = refreshed;
-            }
+            if (refreshed < 0) return;
+            sourceOperatorIndex = refreshed;
         }
         if (lastSourceOperator != null && lastSourceOperator != sourceOperator) {
             int refreshed = indexOfByIdentity(ops, lastSourceOperator);
-            if (refreshed >= 0) {
-                lastSourceOperatorIndex = refreshed;
-            }
+            if (refreshed < 0) return;
+            lastSourceOperatorIndex = refreshed;
         } else if (lastSourceOperator == sourceOperator && sourceOperator != null) {
             lastSourceOperatorIndex = sourceOperatorIndex;
         }
         if (sourceOperatorIndex < 0 || sourceOperatorIndex >= ops.size()) return;
 
+        if (replacementTail == null) {
+            originalReplacementAdvance = (textReplaceOptions == null || textReplaceOptions.getReplaceAdjustmentAction()
+                    == TextReplaceOptions.ReplaceAdjustment.None)
+                    ? measurePartialAdvance(ops, sourceOperatorIndex, oldText) : Double.NaN;
+        }
         boolean mutated = false;
         int last = lastSourceOperatorIndex >= sourceOperatorIndex
                 ? lastSourceOperatorIndex : sourceOperatorIndex;
+        String replacementTextForFont = null;
+        boolean subsetFallback = false;
+        if (last == sourceOperatorIndex && sourceFont != null && !sourceFont.isComposite()
+                && textReplaceOptions != null && textReplaceOptions.getReplaceAdjustmentAction()
+                    == TextReplaceOptions.ReplaceAdjustment.AdjustSpaceWidth) {
+            mutated = replaceSubsetRangeWithFallback(ops, sourceOperatorIndex, oldText, newText);
+            subsetFallback = mutated;
+        }
+        if (last == sourceOperatorIndex && sourceFont != null && !sourceFont.isComposite()
+                && !mutated
+                && (textReplaceOptions == null || textReplaceOptions.getReplaceAdjustmentAction()
+                    == TextReplaceOptions.ReplaceAdjustment.None)) {
+            mutated = replaceSuffixWithFallbackFont(ops, sourceOperatorIndex, oldText, newText);
+        }
+        if (!mutated && last == sourceOperatorIndex && sourceFont != null
+                && oldText != null && !oldText.isEmpty()) {
+            byte[] raw = rawOpBytes(ops.getAt(sourceOperatorIndex));
+            String decoded = replacementOperatorText;
+            if (decoded == null && raw != null) {
+                try {
+                    decoded = sourceFont.decode(raw);
+                } catch (IOException e) {
+                    LOG.fine("Cannot decode the original text for a later font change: " + e.getMessage());
+                }
+            }
+            // Only reuse a complete operator: changing a font for a substring
+            // must not silently rewrite unrelated neighbouring text.
+            if (decoded != null && decoded.trim().equals(oldText.trim())) {
+                int start = decoded.indexOf(oldText);
+                if (start >= 0) {
+                    replacementTextForFont = decoded.substring(0, start) + newText
+                            + decoded.substring(start + oldText.length());
+                }
+            }
+        }
 
         // TextReplaceOptions.AdjustSpaceWidth: keep text following the replaced
         // run in place by emitting a compensating TJ adjustment, so a longer or
         // shorter replacement does not shift the rest of the line (PDFNET_59697).
-        if (last == sourceOperatorIndex
+        if (!mutated && last == sourceOperatorIndex && newText.isEmpty() && sourceFont != null
+                && !sourceFont.isComposite() && textReplaceOptions != null
+                && textReplaceOptions.getReplaceAdjustmentAction()
+                        == TextReplaceOptions.ReplaceAdjustment.None) {
+            mutated = replaceDecodedRangeInSingleOp(ops, sourceOperatorIndex, oldText, newText, true);
+        }
+        if (!mutated && last == sourceOperatorIndex
                 && textReplaceOptions != null
                 && textReplaceOptions.getReplaceAdjustmentAction()
                         == TextReplaceOptions.ReplaceAdjustment.AdjustSpaceWidth) {
             mutated = replaceTextInSingleOpAdjustSpace(ops, sourceOperatorIndex, oldText, newText);
         }
-        if (!mutated && last == sourceOperatorIndex && sourceTextLength >= 0) {
+        if (!mutated && last == sourceOperatorIndex && sourceFont != null && sourceFont.isComposite()) {
+            mutated = replaceDecodedRangeInSingleOp(ops, sourceOperatorIndex, oldText, newText);
+        }
+        if (!mutated && last == sourceOperatorIndex && sourceFont != null && !sourceFont.isComposite()
+                && "TJ".equals(ops.getAt(sourceOperatorIndex).getName())) {
+            // Preserve positioning adjustments outside the edited range (ISO
+            // 32000-1 §9.4.3); flattening TJ to Tj loses the remaining layout.
+            mutated = replaceDecodedRangeInSingleOp(ops, sourceOperatorIndex, oldText, newText);
+        }
+        if (!mutated && last == sourceOperatorIndex && sourceTextLength >= 0
+                && (sourceFont == null || !sourceFont.isComposite())) {
             mutated = replaceTextInSingleOp(ops, sourceOperatorIndex, oldText, newText);
+        }
+        if (!mutated && last == sourceOperatorIndex && sourceFont != null && !sourceFont.isComposite()) {
+            mutated = replaceDecodedRangeInSingleOp(ops, sourceOperatorIndex, oldText, newText);
         }
         // When the fragment spans several adjacent text-show ops, replace only
         // the covered sub-range (tracked by sourceTextStart/Length in code
@@ -394,6 +648,11 @@ public class TextFragment extends BaseParagraph {
                 && sourceTextStart >= 0 && sourceTextLength >= 0) {
             mutated = replaceAcrossOperators(ops, sourceOperatorIndex, last, newText);
             crossHandled = mutated;
+        }
+        if (!mutated && last == sourceOperatorIndex && sourceFont != null && sourceFont.isComposite()) {
+            // A partial composite-font match must never be treated as raw
+            // one-byte text or replaced by discarding the entire operator.
+            return;
         }
         if (!mutated) {
             mutated = replaceTextOp(ops, sourceOperatorIndex, newText);
@@ -413,11 +672,21 @@ public class TextFragment extends BaseParagraph {
         // re-asserted after every replacement so subsequent content keeps
         // rendering in the right font and assertions like PDFNET_43250's
         // "original font really restored after text replacement" succeed.
-        if (mutated) {
+        if (mutated && !subsetFallback) {
             insertFontRestoreAfter(ops, last);
         }
 
         if (mutated) {
+            if (replacementTail != null) {
+                int currentIndex = sourceOperator == null ? sourceOperatorIndex : indexOfByIdentity(ops, sourceOperator);
+                if (currentIndex >= 0) {
+                    byte[] current = rawOpBytes(ops.getAt(currentIndex));
+                    SelectFont active = findActiveFontBefore(ops, currentIndex);
+                    if (current != null && active != null) updateReplacementCompensation(sourceFont, current,
+                            active.getSize(), sourceFont.isComposite() ? 2 : 1);
+                }
+            }
+            replacementOperatorText = replacementTextForFont;
             if (sourceContentStream != null) {
                 // setDecodedData clears the encoded cache; the writer's
                 // prepareEncodedData() will re-encode through the existing
@@ -618,6 +887,8 @@ public class TextFragment extends BaseParagraph {
             if (idx < 0 || idx >= ops.size()) {
                 return;
             }
+            if (pendingFont != null && Double.isFinite(originalReplacementAdvance)
+                    && isolateSizedPartialReplacement(ops, idx, newSize, oldSize)) return;
             // The on-screen size is Tf × |text-matrix glyph scale| × |CTM scale|.
             // We rewrite the single carrier operator found walking back from the
             // show op, using ABSOLUTE target values so repeated/again calls (and
@@ -673,6 +944,12 @@ public class TextFragment extends BaseParagraph {
                 }
             }
             if (mutated) {
+                SelectFont active = findActiveFontBefore(ops, idx);
+                byte[] current = rawOpBytes(ops.getAt(idx));
+                if (active != null && current != null && replacementTail != null) {
+                    updateReplacementCompensation(sourceFont, current, active.getSize(), sourceFont.isComposite() ? 2 : 1);
+                    sourceTfSize = active.getSize();
+                }
                 if (sourceContentStream != null) {
                     sourceContentStream.setDecodedData(serializeOperators(ops));
                 } else if (page != null) {
@@ -816,19 +1093,14 @@ public class TextFragment extends BaseParagraph {
                 return;
             }
             Operator showOp = ops.getAt(idx);
-            String opText = getOpText(showOp);
+            String opText = replacementOperatorText != null
+                    ? replacementOperatorText : getOpText(showOp);
             if (opText == null || opText.isEmpty()) {
                 return;
             }
 
-            // The governing font-selection op currently in scope (walk back within
-            // the enclosing text object). We restore it after our glyphs.
-            SelectFont governing = null;
-            for (int i = idx - 1; i >= 0; i--) {
-                Operator op = ops.getAt(i);
-                if (op instanceof SelectFont) { governing = (SelectFont) op; break; }
-                if (op instanceof BT || op instanceof ET) { break; }
-            }
+            // Text-state parameters survive BT/ET; q/Q save and restore them.
+            SelectFont governing = findActiveFontBefore(ops, idx);
             double size = governing != null ? governing.getSize()
                     : (sourceTfSize > 0 ? sourceTfSize : getTextState().getFontSize());
             if (size <= 0) size = 1.0;
@@ -844,6 +1116,19 @@ public class TextFragment extends BaseParagraph {
 
             // Re-encode this operator's text as Identity-H glyph indices.
             byte[] gidBytes = encodeAsGlyphIndices(opText, reader);
+            if (replacementTail != null) {
+                org.aspose.pdf.engine.pdfobjects.PdfDictionary resources = sourceResources != null
+                        ? sourceResources : page.getResources().getPdfDictionary();
+                org.aspose.pdf.engine.pdfobjects.PdfDictionary fonts = asDict(resources.get("Font"));
+                org.aspose.pdf.engine.pdfobjects.PdfDictionary fd = fonts == null ? null : asDict(fonts.get(resName));
+                if (fd != null) {
+                    PdfFont written = PdfFont.fromDictionary(fd,
+                            page.getOwningDocument() == null ? null : page.getOwningDocument().getParser());
+                    updateReplacementCompensation(written, gidBytes, size, 2);
+                    sourceFont = written;
+                    sourceFontName = resName;
+                }
+            }
             List<PdfBase> operand = new ArrayList<>(1);
             operand.add(new PdfString(gidBytes));
             ops.setAt(idx, new ShowText(operand));
@@ -914,47 +1199,52 @@ public class TextFragment extends BaseParagraph {
                 return;
             }
             Operator showOp = ops.getAt(idx);
-            String opText = getOpText(showOp);
+            String opText = replacementOperatorText != null
+                    ? replacementOperatorText : getOpText(showOp);
             if (opText == null || opText.isEmpty()) {
                 return;
             }
 
-            // Register (or reuse) the simple font, then repoint the governing
-            // font-selection operator at it. Mutating the governing Tf (rather than
-            // bracketing) means no residual reference to the old font remains, which
-            // is what lets RemoveUnusedFonts actually drop it.
+            if (applySimpleFontToPartialRange(ops, idx, newFont)) return;
+
+            // Register the simple font and apply it only to this show operator.
+            // Adjacent operators can share the original Tf and must retain it.
             String resName = registerSimpleFontOnResources(newFont);
             if (resName == null) {
                 return;
             }
-            SelectFont governing = null;
-            int govIdx = -1;
-            for (int i = idx - 1; i >= 0; i--) {
-                Operator op = ops.getAt(i);
-                if (op instanceof SelectFont) { governing = (SelectFont) op; govIdx = i; break; }
-                if (op instanceof BT || op instanceof ET) break;
-            }
-            if (governing != null) {
-                // Repoint the active Tf at the new resource, keeping its size, and
-                // remember the displaced font so RemoveUnusedFonts can retire any
-                // other selections of it (e.g. a leading Tf governing empty runs).
-                String oldName = governing.getFontName();
-                if (oldName != null && !oldName.equals(resName)) {
-                    recordReplacedFont(oldName);
-                }
-                ops.setAt(govIdx, new SelectFont(resName, governing.getSize()));
-            } else {
-                double size = sourceTfSize > 0 ? sourceTfSize : getTextState().getFontSize();
-                if (size <= 0) size = 1.0;
-                ops.addAt(idx, new SelectFont(resName, size));
-                idx++;
-            }
-
+            SelectFont governing = findActiveFontBefore(ops, idx);
             // Re-encode this operator's text as WinAnsi single-byte codes.
             byte[] enc = encodeWinAnsi(opText);
+            if (replacementTail != null) {
+                org.aspose.pdf.engine.pdfobjects.PdfDictionary resources = sourceResources != null
+                        ? sourceResources : page.getResources().getPdfDictionary();
+                org.aspose.pdf.engine.pdfobjects.PdfDictionary fonts = asDict(resources.get("Font"));
+                org.aspose.pdf.engine.pdfobjects.PdfDictionary fd = fonts == null ? null : asDict(fonts.get(resName));
+                if (fd != null) {
+                    PdfFont written = PdfFont.fromDictionary(fd,
+                            page.getOwningDocument() == null ? null : page.getOwningDocument().getParser());
+                    double size = governing != null ? governing.getSize() : sourceTfSize;
+                    updateReplacementCompensation(written, enc, size, 1);
+                    sourceFont = written;
+                    sourceFontName = resName;
+                }
+            }
             List<PdfBase> operand = new ArrayList<>(1);
             operand.add(new PdfString(enc));
             ops.setAt(idx, new ShowText(operand));
+
+            double size = governing != null ? governing.getSize()
+                    : sourceTfSize > 0 ? sourceTfSize : getTextState().getFontSize();
+            if (size <= 0) size = 1.0;
+            if (governing != null) {
+                String oldName = governing.getFontName();
+                if (oldName != null) {
+                    if (!oldName.equals(resName)) recordReplacedFont(oldName);
+                    ops.addAt(idx + 1, new SelectFont(oldName, governing.getSize()));
+                }
+            }
+            ops.addAt(idx, new SelectFont(resName, size));
 
             if (editOptions != null
                     && editOptions.getFontReplaceBehavior() == TextEditOptions.FontReplace.RemoveUnusedFonts) {
@@ -972,6 +1262,82 @@ public class TextFragment extends BaseParagraph {
         } catch (Exception e) {
             LOG.warning("Failed to write Standard-14 font change back: " + e.getMessage());
         }
+    }
+
+    /**
+     * Applies a simple font only to a verified substring of one show operator.
+     * Retained TJ adjustments remain in their original order; adjustments within
+     * the changed run belonged to the old font (ISO 32000-1, 9.4.3).
+     */
+    private boolean applySimpleFontToPartialRange(OperatorCollection ops, int idx, Font newFont) throws IOException {
+        if (sourceFont == null || sourceFont.isComposite() || sourceTextStart < 0 || getText().isEmpty()
+                || (lastSourceOperator != null && sourceOperator != lastSourceOperator)
+                || (editOptions != null && editOptions.getFontReplaceBehavior()
+                    == TextEditOptions.FontReplace.RemoveUnusedFonts)) return false;
+        Operator original = ops.getAt(idx);
+        byte[] raw = rawOpBytes(original);
+        if (raw == null) return false;
+        String decoded = sourceFont.decode(raw);
+        if (decoded == null || decoded.length() != raw.length) return false;
+        for (byte code : raw) if (sourceFont.decode(new byte[]{code}).length() != 1) return false;
+        int start = findBestReplacementStart(decoded, getText());
+        int end = start + getText().length();
+        if (start < 0 || end > raw.length || (start == 0 && end == raw.length)) return false;
+        for (int i = 0; i < getText().length(); i++) {
+            char ch = getText().charAt(i);
+            if (ch < 32 || ch > 126) return false;
+        }
+        SelectFont governing = findActiveFontBefore(ops, idx);
+        if (governing == null || governing.getSize() <= 0) return false;
+        PdfArray parts = new PdfArray();
+        if (original instanceof ShowText) parts.add(new PdfString(raw));
+        else if ("TJ".equals(original.getName()) && original.getOperands() != null
+                && !original.getOperands().isEmpty() && original.getOperands().get(0) instanceof PdfArray)
+            parts = (PdfArray) original.getOperands().get(0);
+        else return false;
+        PdfArray before = new PdfArray(), after = new PdfArray();
+        int offset = 0;
+        for (PdfBase part : parts) {
+            if (part instanceof PdfString) {
+                byte[] bytes = ((PdfString) part).getBytes();
+                int left = Math.max(0, Math.min(bytes.length, start - offset));
+                int right = Math.max(0, Math.min(bytes.length, end - offset));
+                if (left > 0) before.add(new PdfString(java.util.Arrays.copyOfRange(bytes, 0, left)));
+                if (right < bytes.length) after.add(new PdfString(java.util.Arrays.copyOfRange(bytes, right, bytes.length)));
+                offset += bytes.length;
+            } else if (part instanceof PdfFloat || part instanceof org.aspose.pdf.engine.pdfobjects.PdfInteger) {
+                // Kerning within the changed range belongs to its original font.
+                if (offset <= start) before.add(part);
+                else if (offset >= end) after.add(part);
+            } else return false;
+        }
+        String resource = registerSimpleFontOnResources(newFont);
+        if (resource == null) return false;
+        List<PdfBase> operands = new ArrayList<>();
+        operands.add(before);
+        ops.setAt(idx, new SetGlyphsPositionShowText(operands));
+        ops.addAt(idx + 1, new SelectFont(resource, governing.getSize()));
+        List<PdfBase> replacement = new ArrayList<>();
+        replacement.add(new PdfString(encodeWinAnsi(getText())));
+        ShowText newShow = new ShowText(replacement);
+        ops.addAt(idx + 2, newShow);
+        ops.addAt(idx + 3, new SelectFont(governing.getFontName(), governing.getSize()));
+        List<PdfBase> tail = new ArrayList<>(); tail.add(after);
+        ops.addAt(idx + 4, new SetGlyphsPositionShowText(tail));
+        sourceOperator = newShow; lastSourceOperator = newShow;
+        sourceOperatorIndex = idx + 2; lastSourceOperatorIndex = idx + 2;
+        sourceTextStart = 0; sourceTextLength = getText().length();
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary resources = sourceResources != null
+                ? sourceResources : page.getResources().getPdfDictionary();
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary fonts = asDict(resources.get("Font"));
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary fd = fonts == null ? null : asDict(fonts.get(resource));
+        if (fd != null) sourceFont = PdfFont.fromDictionary(fd,
+                page.getOwningDocument() == null ? null : page.getOwningDocument().getParser());
+        sourceFontName = resource; simpleReverseMap = null;
+        if (sourceContentStream != null) sourceContentStream.setDecodedData(serializeOperators(ops));
+        else if (page != null) page.markContentsDirty();
+        if (page != null && page.getOwningDocument() != null) page.getOwningDocument().requestFullRewrite();
+        return true;
     }
 
     /**
@@ -1112,7 +1478,9 @@ public class TextFragment extends BaseParagraph {
                 org.aspose.pdf.engine.pdfobjects.PdfDictionary fd = asDict(fonts.get(key));
                 if (fd != null && baseFont.equals(fd.getNameAsString("BaseFont"))
                         && "Type1".equals(fd.getNameAsString("Subtype"))
-                        && fd.get("FontDescriptor") == null) {
+                        && fd.get("FontDescriptor") == null
+                        && fd.get("ToUnicode") == null
+                        && "WinAnsiEncoding".equals(fd.getNameAsString("Encoding"))) {
                     return key.getName();
                 }
             }
@@ -1402,46 +1770,451 @@ public class TextFragment extends BaseParagraph {
         }
     }
 
-    /** Returns the 0-based index of {@code op} in {@code ops} by reference, or -1. */
+    /** Returns the 0-based index of an operator or its current replacement, or -1. */
     private static int indexOfByIdentity(OperatorCollection ops, Operator op) {
-        if (op == null) return -1;
-        for (int i = 0; i < ops.size(); i++) {
-            if (ops.getAt(i) == op) return i;
+        return ops.indexOfCurrentVersion(op);
+    }
+
+    /** Isolates a single-byte substring so its font size does not affect neighboring glyphs. */
+    private boolean isolateSizedPartialReplacement(OperatorCollection ops, int idx, double newSize, double oldSize) throws IOException {
+        if (sourceFont == null || sourceFont.isComposite() || oldSize <= 0 || getText().isEmpty()
+                || (editOptions != null && editOptions.getFontReplaceBehavior()
+                    == TextEditOptions.FontReplace.RemoveUnusedFonts)) return false;
+        Operator op = ops.getAt(idx);
+        byte[] raw = rawOpBytes(op);
+        if (raw == null) return false;
+        String decoded = sourceFont.decode(raw), text = getText();
+        if (decoded == null || decoded.length() != raw.length) return false;
+        for (byte code : raw) if (sourceFont.decode(new byte[]{code}).length() != 1) return false;
+        int start = findBestReplacementStart(decoded, text), end = start + text.length();
+        if (start < 0 || end > raw.length || (start == 0 && end == raw.length)) return false;
+        PdfArray parts = new PdfArray();
+        if (op instanceof ShowText) parts.add(new PdfString(raw));
+        else if ("TJ".equals(op.getName()) && op.getOperands().get(0) instanceof PdfArray)
+            parts = (PdfArray) op.getOperands().get(0);
+        else return false;
+        PdfArray before = new PdfArray(), after = new PdfArray();
+        int offset = 0;
+        for (PdfBase part : parts) {
+            if (part instanceof PdfString) {
+                byte[] bytes = ((PdfString) part).getBytes();
+                int left = Math.max(0, Math.min(bytes.length, start - offset));
+                int right = Math.max(0, Math.min(bytes.length, end - offset));
+                if (left > 0) before.add(new PdfString(java.util.Arrays.copyOfRange(bytes, 0, left)));
+                if (right < bytes.length) after.add(new PdfString(java.util.Arrays.copyOfRange(bytes, right, bytes.length)));
+                offset += bytes.length;
+            } else if (part instanceof PdfFloat || part instanceof org.aspose.pdf.engine.pdfobjects.PdfInteger) {
+                if (offset <= start) before.add(part); else if (offset >= end) after.add(part);
+                else return false;
+            } else return false;
         }
-        return -1;
+        SelectFont governing = findActiveFontBefore(ops, idx);
+        if (governing == null || governing.getSize() <= 0) return false;
+        double newTf = governing.getSize() * newSize / oldSize;
+        byte[] selected = java.util.Arrays.copyOfRange(raw, start, end);
+        replacementTail = new PdfArray();
+        replacementTail.add(new PdfFloat(0));
+        for (PdfBase part : after) replacementTail.add(part);
+        replacementTailTf = governing.getSize();
+        updateReplacementCompensation(sourceFont, selected, newTf, 1);
+        List<PdfBase> operand = new ArrayList<>(); operand.add(before);
+        ops.setAt(idx, new SetGlyphsPositionShowText(operand));
+        ops.addAt(idx + 1, new SelectFont(governing.getFontName(), newTf));
+        List<PdfBase> shown = new ArrayList<>(); shown.add(new PdfString(selected));
+        ShowText newShow = new ShowText(shown); ops.addAt(idx + 2, newShow);
+        ops.addAt(idx + 3, new SelectFont(governing.getFontName(), governing.getSize()));
+        List<PdfBase> tailOperand = new ArrayList<>(); tailOperand.add(replacementTail);
+        ops.addAt(idx + 4, new SetGlyphsPositionShowText(tailOperand));
+        sourceOperator = newShow; lastSourceOperator = newShow;
+        sourceOperatorIndex = idx + 2; lastSourceOperatorIndex = idx + 2;
+        sourceTextStart = 0; sourceTextLength = text.length(); sourceTfSize = newTf;
+        if (sourceContentStream != null) sourceContentStream.setDecodedData(serializeOperators(ops));
+        else page.markContentsDirty();
+        if (page.getOwningDocument() != null) page.getOwningDocument().requestFullRewrite();
+        return true;
+    }
+
+    /** Preserves the following text's advance using TJ text-space units (ISO 32000-1, 9.4.3). */
+    private void updateReplacementCompensation(PdfFont font, byte[] bytes, double size, int stride) {
+        if (replacementTail == null || font == null || bytes.length % stride != 0) return;
+        double advance = 0;
+        for (int i = 0; i < bytes.length; i += stride) {
+            int code = bytes[i] & 255;
+            if (stride == 2) code = (code << 8) | (bytes[i + 1] & 255);
+            advance += font.getWidth(code) * font.getWidthUnitScale() * size + getTextState().getCharacterSpacing();
+            if (stride == 1 && code == 32) advance += getTextState().getWordSpacing();
+        }
+        replacementTail.set(0, new PdfFloat((advance - originalReplacementAdvance) * 1000 / replacementTailTf));
+    }
+
+    /** Measures a verified one-byte range, including internal TJ adjustments. */
+    private double measurePartialAdvance(OperatorCollection ops, int idx, String text) throws IOException {
+        if (sourceFont == null || sourceFont.isComposite() || text == null || text.isEmpty()
+                || (lastSourceOperator != null && sourceOperator != lastSourceOperator)) return Double.NaN;
+        Operator op = ops.getAt(idx);
+        byte[] raw = rawOpBytes(op);
+        if (raw == null) return Double.NaN;
+        String decoded = sourceFont.decode(raw);
+        if (decoded == null || decoded.length() != raw.length) return Double.NaN;
+        for (byte code : raw) if (sourceFont.decode(new byte[]{code}).length() != 1) return Double.NaN;
+        int start = findBestReplacementStart(decoded, text), end = start + text.length();
+        if (start < 0 || end > raw.length || (start == 0 && end == raw.length) || sourceTfSize <= 0) return Double.NaN;
+        double advance = 0;
+        for (int i = start; i < end; i++) {
+            int code = raw[i] & 255;
+            advance += sourceFont.getWidth(code) * sourceFont.getWidthUnitScale() * sourceTfSize
+                    + getTextState().getCharacterSpacing();
+            if (code == 32) advance += getTextState().getWordSpacing();
+        }
+        if ("TJ".equals(op.getName())) {
+            if (!(op.getOperands().get(0) instanceof PdfArray)) return Double.NaN;
+            int offset = 0;
+            for (PdfBase part : (PdfArray) op.getOperands().get(0)) {
+                if (part instanceof PdfString) offset += ((PdfString) part).getBytes().length;
+                else if (offset > start && offset < end) {
+                    double n;
+                    if (part instanceof PdfFloat) n = ((PdfFloat) part).doubleValue();
+                    else if (part instanceof org.aspose.pdf.engine.pdfobjects.PdfInteger)
+                        n = ((org.aspose.pdf.engine.pdfobjects.PdfInteger) part).longValue();
+                    else return Double.NaN;
+                    advance -= n * sourceTfSize / 1000;
+                }
+            }
+        }
+        return advance;
+    }
+
+    /** Replaces a range missing from an explicitly declared Type 1 subset.
+     * The retained TJ entries keep their original positioning (ISO 32000-1
+     * 9.4.3); the removed advance is compensated after the replacement. */
+    private boolean replaceSubsetRangeWithFallback(OperatorCollection ops, int idx,
+                                                    String oldText, String newText) throws IOException {
+        if (oldText == null || oldText.isEmpty() || newText == null || newText.isEmpty()
+                || sourceTextStart < 0 || sourceTextLength != oldText.length()) return false;
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary dict = sourceFont.getFontDictionary();
+        java.util.Set<String> glyphs = new java.util.HashSet<>();
+        org.aspose.pdf.engine.font.TrueTypeFont trueType = null;
+        if ("Type1".equals(dict.getNameAsString("Subtype"))) {
+            org.aspose.pdf.engine.pdfobjects.PdfDictionary descriptor = asDict(dict.get("FontDescriptor"));
+            if (descriptor == null || !(descriptor.get("CharSet") instanceof PdfString)) return false;
+            String charset = ((PdfString) descriptor.get("CharSet")).getString();
+            for (String glyph : charset.split("/")) if (!glyph.isEmpty()) glyphs.add(glyph);
+            if (glyphs.isEmpty() || sourceFont.getEncoding() == null) return false;
+        } else if (sourceFont instanceof org.aspose.pdf.engine.font.TrueTypeFont
+                && ((org.aspose.pdf.engine.font.TrueTypeFont) sourceFont).getTrueTypeReader() != null) {
+            trueType = (org.aspose.pdf.engine.font.TrueTypeFont) sourceFont;
+        } else return false;
+        java.util.Map<Character, Integer> reverse = buildSimpleReverseMap();
+        boolean missing = false;
+        for (int i = 0; i < newText.length(); i++) {
+            char ch = newText.charAt(i);
+            if (ch < 32 || ch > 126) return false;
+            Integer code = reverse.get(ch);
+            if (trueType != null) {
+                if (code == null || trueType.resolveGlyphId(code) == 0) missing = true;
+            } else {
+                String name = code == null ? null : sourceFont.getEncoding().getGlyphName(code);
+                if (name == null || !glyphs.contains(name)) missing = true;
+            }
+        }
+        if (!missing) return false;
+        Operator original = ops.getAt(idx);
+        byte[] raw = rawOpBytes(original);
+        if (raw == null) return false;
+        String decoded = sourceFont.decode(raw);
+        int start = findBestReplacementStart(decoded, oldText), end = start + sourceTextLength;
+        if (start < 0 || end > raw.length) return false;
+        if (decoded.length() != raw.length || !decoded.substring(start, end).equals(oldText)) return false;
+        for (byte code : raw) if (sourceFont.decode(new byte[]{code}).length() != 1) return false;
+        SelectFont governing = findActiveFontBefore(ops, idx);
+        if (governing == null || governing.getSize() <= 0) return false;
+
+        PdfArray before = new PdfArray(), after = new PdfArray();
+        double removedAdjust = 0;
+        PdfArray parts = new PdfArray();
+        if (original instanceof ShowText) parts.add(new PdfString(raw));
+        else if ("TJ".equals(original.getName()) && original.getOperands() != null
+                && !original.getOperands().isEmpty() && original.getOperands().get(0) instanceof PdfArray)
+            parts = (PdfArray) original.getOperands().get(0);
+        else return false;
+        int offset = 0;
+        for (PdfBase part : parts) {
+            if (part instanceof PdfString) {
+                byte[] bytes = ((PdfString) part).getBytes();
+                int left = Math.max(0, Math.min(bytes.length, start - offset));
+                int right = Math.max(0, Math.min(bytes.length, end - offset));
+                if (left > 0) before.add(new PdfString(java.util.Arrays.copyOfRange(bytes, 0, left)));
+                if (right < bytes.length) after.add(new PdfString(java.util.Arrays.copyOfRange(bytes, right, bytes.length)));
+                offset += bytes.length;
+            } else if (part instanceof PdfFloat || part instanceof org.aspose.pdf.engine.pdfobjects.PdfInteger) {
+                if (offset <= start) before.add(part);
+                else if (offset >= end) after.add(part);
+                else removedAdjust += part instanceof PdfFloat ? ((PdfFloat) part).doubleValue()
+                        : ((org.aspose.pdf.engine.pdfobjects.PdfInteger) part).longValue();
+            } else return false;
+        }
+        Font fallbackFont = trueType != null && getTextState().getFontName() != null
+                ? FontRepository.findFont(getTextState().getFontName()) : FontRepository.findFont("Times New Roman");
+        byte[] fontBytes = fallbackFont.getFontData();
+        if (fontBytes == null || !fallbackFont.hasGlyphs(newText)) {
+            fallbackFont = FontRepository.findFont("Times New Roman");
+            fontBytes = fallbackFont.getFontData();
+        }
+        if (fontBytes == null || !fallbackFont.hasGlyphs(newText)) return false;
+        if (trueType == null) fallbackFont.setName("TimesNewRoman");
+        org.aspose.pdf.engine.font.ttf.TrueTypeReader reader = new org.aspose.pdf.engine.font.ttf.TrueTypeReader(fontBytes);
+        String resource = registerEmbeddedFontOnPage(fallbackFont, fontBytes);
+        if (resource == null) return false;
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary resources = sourceResources != null
+                ? sourceResources : page.getResources().getPdfDictionary();
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary fonts = asDict(resources.get("Font"));
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary fallbackDict = fonts == null ? null : asDict(fonts.get(resource));
+        if (fallbackDict == null) return false;
+        PdfFont fallback = PdfFont.fromDictionary(fallbackDict,
+                page.getOwningDocument() == null ? null : page.getOwningDocument().getParser());
+        double size = governing.getSize();
+        TextState state = getTextState();
+        double tc = state == null ? 0 : state.getCharacterSpacing();
+        double tw = state == null ? 0 : state.getWordSpacing();
+        double oldAdvance = -removedAdjust * size / 1000.0, newAdvance = 0;
+        for (int i = start; i < end; i++) {
+            int code = raw[i] & 255;
+            oldAdvance += sourceFont.getWidth(code) * sourceFont.getWidthUnitScale() * size + tc;
+            if (code == 32) oldAdvance += tw;
+        }
+        for (int i = 0; i < newText.length(); i++) {
+            int gid = reader.getGlyphId(newText.charAt(i));
+            newAdvance += fallback.getWidth(gid) * fallback.getWidthUnitScale() * size + tc;
+        }
+        if (trueType != null && rectangle != null && fallbackFont.hasGlyphs(oldText)
+                && decoded.substring(end).trim().isEmpty()) {
+            // Text in separately positioned BT/ET blocks does not inherit the
+            // preceding text advance. If a longer replacement collides with
+            // the next run on the same line, shift the contiguous following
+            // runs by the change in advance (ISO 32000-1, 9.4.4).
+            double oldFontAdvance = 0, newFontAdvance = 0;
+            for (int i = 0; i < oldText.length(); i++)
+                oldFontAdvance += reader.getAdvanceWidth(reader.getGlyphId(oldText.charAt(i)));
+            for (int i = 0; i < newText.length(); i++)
+                newFontAdvance += reader.getAdvanceWidth(reader.getGlyphId(newText.charAt(i)));
+            double shift = (newFontAdvance - oldFontAdvance) * size / reader.getUnitsPerEm()
+                    + (newText.length() - oldText.length()) * tc;
+            shift *= getTextState().getHorizontalScaling() / 100.0;
+            if (shift > 0) shiftAdjacentAbsoluteRuns(ops, shift, size);
+        }
+        double adjustment = (newAdvance - oldAdvance) * 1000.0 / size;
+        List<PdfBase> operand = new ArrayList<>();
+        operand.add(before);
+        ops.setAt(idx, new SetGlyphsPositionShowText(operand));
+        ops.addAt(idx + 1, new SelectFont(resource, size));
+        List<PdfBase> replacement = new ArrayList<>();
+        replacement.add(new PdfString(encodeAsGlyphIndices(newText, reader)));
+        ShowText replacementOperator = new ShowText(replacement);
+        ops.addAt(idx + 2, replacementOperator);
+        ops.addAt(idx + 3, new SelectFont(governing.getFontName(), size));
+        PdfArray tail = new PdfArray();
+        if (Math.abs(adjustment) > 0.00001) tail.add(new PdfFloat(adjustment));
+        for (PdfBase part : after) tail.add(part);
+        List<PdfBase> tailOperand = new ArrayList<>();
+        tailOperand.add(tail);
+        ops.addAt(idx + 4, new SetGlyphsPositionShowText(tailOperand));
+        sourceOperator = replacementOperator;
+        lastSourceOperator = replacementOperator;
+        sourceOperatorIndex = idx + 2;
+        lastSourceOperatorIndex = idx + 2;
+        sourceTextStart = 0;
+        sourceTextLength = newText.length();
+        sourceFont = fallback;
+        sourceFontName = resource;
+        simpleReverseMap = null;
+        if (page.getOwningDocument() != null) page.getOwningDocument().requestFullRewrite();
+        return true;
+    }
+
+    private void shiftAdjacentAbsoluteRuns(OperatorCollection ops, double shift, double fontSize) throws IOException {
+        if (page == null || rectangle == null || !Double.isFinite(shift)) return;
+        List<TextFragment> candidates = new ArrayList<>();
+        for (TextFragment f : new TextExtractor(page.getOwningDocument() == null
+                ? null : page.getOwningDocument().getParser()).extract(page)) {
+            Rectangle r = f.getRectangle();
+            if (r == null || f.getPosition() == null || f.getText() == null || f.getText().trim().isEmpty()
+                    || f.getSourceOperators() != ops || f.getSourceContentStream() != sourceContentStream
+                    || f.getSourceOperator() == sourceOperator || r.getLLX() < rectangle.getURX() - 0.1
+                    || Math.abs(r.getLLY() - rectangle.getLLY()) > Math.max(0.1, fontSize * 0.05)) continue;
+            candidates.add(f);
+        }
+        candidates.sort(java.util.Comparator.comparingDouble(f -> f.getRectangle().getLLX()));
+        List<org.aspose.pdf.operators.SetTextMatrix> matrices = new ArrayList<>();
+        double right = rectangle.getURX();
+        for (TextFragment f : candidates) {
+            Rectangle r = f.getRectangle();
+            if (r.getLLX() - right > fontSize) break;
+            int showIndex = indexOfByIdentity(ops, f.getSourceOperator());
+            org.aspose.pdf.operators.SetTextMatrix found = null;
+            for (int i = showIndex - 1; i >= 0; i--) {
+                Operator op = ops.getAt(i);
+                if (op instanceof org.aspose.pdf.operators.SetTextMatrix) {
+                    found = (org.aspose.pdf.operators.SetTextMatrix) op;
+                    break;
+                }
+                if ("BT".equals(op.getName()) || "ET".equals(op.getName())) break;
+            }
+            if (found == null) return;
+            org.aspose.pdf.Matrix m = found.getMatrix();
+            if (Math.abs(m.getA() - 1) > 1e-8 || Math.abs(m.getB()) > 1e-8
+                    || Math.abs(m.getC()) > 1e-8 || Math.abs(m.getD() - 1) > 1e-8
+                    || Math.abs(m.getE() - f.getPosition().getXIndent()) > 0.01
+                    || Math.abs(m.getF() - f.getPosition().getYIndent()) > 0.01) return;
+            if (!matrices.contains(found)) matrices.add(found);
+            right = Math.max(right, r.getURX());
+        }
+        if (!matrices.isEmpty() && page.getRect() != null && right + shift > page.getRect().getURX()) return;
+        for (org.aspose.pdf.operators.SetTextMatrix op : matrices) {
+            int index = indexOfByIdentity(ops, op);
+            if (index < 0) continue;
+            org.aspose.pdf.Matrix m = op.getMatrix();
+            ops.setAt(index, new org.aspose.pdf.operators.SetTextMatrix(new org.aspose.pdf.Matrix(
+                    m.getA(), m.getB(), m.getC(), m.getD(), m.getE() + shift, m.getF())));
+        }
+    }
+
+    /**
+     * Replaces a suffix with a Standard-14 font when the original simple font
+     * cannot encode the replacement. The source prefix and its TJ adjustments
+     * remain in the original font; the fallback applies only to the new text.
+     * The limited suffix case keeps source offsets and surrounding operators
+     * unambiguous (ISO 32000-1 sections 9.4.3 and 9.6).
+     */
+    private boolean replaceSuffixWithFallbackFont(OperatorCollection ops, int idx,
+                                                   String oldText, String newText) throws IOException {
+        if (oldText == null || oldText.isEmpty() || newText == null || newText.isEmpty()
+                || sourceTextStart < 0 || sourceTextLength != oldText.length()) {
+            return false;
+        }
+        java.util.Map<Character, Integer> reverse = buildSimpleReverseMap();
+        boolean missing = false;
+        for (int i = 0; i < newText.length(); i++) {
+            char ch = newText.charAt(i);
+            if (ch < 32 || ch > 126) return false;
+            if (!reverse.containsKey(ch)) missing = true;
+        }
+        if (!missing) return false;
+
+        Operator original = ops.getAt(idx);
+        byte[] raw = rawOpBytes(original);
+        if (raw == null || sourceTextStart + sourceTextLength != raw.length) return false;
+        String decoded = sourceFont.decode(raw);
+        // Byte offsets are safe only for one-code-unit mappings.
+        if (decoded.length() != raw.length || !decoded.substring(sourceTextStart).equals(oldText)) return false;
+        for (byte code : raw) {
+            if (sourceFont.decode(new byte[] {code}).length() != 1) return false;
+        }
+        SelectFont governing = findActiveFontBefore(ops, idx);
+        if (governing == null || governing.getFontName() == null) return false;
+
+        PdfArray prefix = new PdfArray();
+        if ("TJ".equals(original.getName())) {
+            List<PdfBase> operands = original.getOperands();
+            if (operands == null || operands.isEmpty() || !(operands.get(0) instanceof PdfArray)) return false;
+            int offset = 0;
+            for (PdfBase part : (PdfArray) operands.get(0)) {
+                if (part instanceof PdfString) {
+                    byte[] bytes = ((PdfString) part).getBytes();
+                    int remaining = sourceTextStart - offset;
+                    if (remaining <= 0) break;
+                    int keep = Math.min(remaining, bytes.length);
+                    if (keep > 0) prefix.add(new PdfString(java.util.Arrays.copyOf(bytes, keep)));
+                    offset += bytes.length;
+                    if (keep < bytes.length) break;
+                } else if (offset <= sourceTextStart) {
+                    prefix.add(part);
+                }
+            }
+        } else if (original instanceof ShowText) {
+            prefix.add(new PdfString(java.util.Arrays.copyOf(raw, sourceTextStart)));
+        } else {
+            return false;
+        }
+
+        String base = sourceFont.getBaseFont();
+        String lower = base == null ? "" : base.toLowerCase(java.util.Locale.ROOT);
+        boolean bold = lower.contains("bold");
+        boolean italic = lower.contains("italic") || lower.contains("oblique");
+        String standard;
+        if (lower.contains("times")) {
+            standard = bold ? (italic ? "Times-BoldItalic" : "Times-Bold")
+                    : (italic ? "Times-Italic" : "Times-Roman");
+        } else if (lower.contains("courier")) {
+            standard = bold ? (italic ? "Courier-BoldOblique" : "Courier-Bold")
+                    : (italic ? "Courier-Oblique" : "Courier");
+        } else {
+            standard = bold ? (italic ? "Helvetica-BoldOblique" : "Helvetica-Bold")
+                    : (italic ? "Helvetica-Oblique" : "Helvetica");
+        }
+        String resource = registerSimpleFontOnResources(new Font(standard));
+        if (resource == null) return false;
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary resources = sourceResources != null
+                ? sourceResources : page.getResources().getPdfDictionary();
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary fonts = asDict(resources.get("Font"));
+        org.aspose.pdf.engine.pdfobjects.PdfDictionary fallbackDictionary = fonts == null ? null : asDict(fonts.get(resource));
+        if (fallbackDictionary == null) return false;
+        org.aspose.pdf.engine.font.PdfFont fallback = org.aspose.pdf.engine.font.PdfFont.fromDictionary(
+                fallbackDictionary, page.getOwningDocument() == null ? null : page.getOwningDocument().getParser());
+
+        List<PdfBase> prefixOperand = new ArrayList<>();
+        prefixOperand.add(prefix);
+        ops.setAt(idx, new SetGlyphsPositionShowText(prefixOperand));
+        ops.addAt(idx + 1, new SelectFont(resource, governing.getSize()));
+        List<PdfBase> replacement = new ArrayList<>();
+        replacement.add(new PdfString(newText.getBytes(StandardCharsets.US_ASCII)));
+        ShowText replacementOperator = new ShowText(replacement);
+        ops.addAt(idx + 2, replacementOperator);
+        ops.addAt(idx + 3, new SelectFont(governing.getFontName(), governing.getSize()));
+        // The fragment now belongs to the new show operator and font. Retain its
+        // identity so subsequent edits still target the replacement, not the prefix.
+        sourceOperator = replacementOperator;
+        lastSourceOperator = replacementOperator;
+        sourceOperatorIndex = idx + 2;
+        lastSourceOperatorIndex = idx + 2;
+        sourceTextStart = 0;
+        sourceTextLength = newText.length();
+        sourceFont = fallback;
+        sourceFontName = resource;
+        simpleReverseMap = null;
+        if (page.getOwningDocument() != null) page.getOwningDocument().requestFullRewrite();
+        return true;
     }
 
     /**
      * Inserts a copy of the currently active {@code Tf} (font selection)
-     * operator immediately after {@code textShowIdx}. Walks backwards within
-     * the enclosing {@code BT..ET} block to find the most recent SelectFont
-     * and clones its font name + size. No-op if none is found (e.g. the
-     * modified op sits outside a text object, which would be a malformed
-     * content stream).
+     * operator immediately after {@code textShowIdx}. Text-state parameters
+     * persist across BT/ET, while q/Q save and restore them (ISO 32000-1
+     * sections 8.4.2 and 9.3). No-op if no active font selection is found.
      */
     private static int insertFontRestoreAfter(OperatorCollection ops, int textShowIdx) {
         if (textShowIdx < 0 || textShowIdx + 1 > ops.size()) {
             return -1;
         }
-        for (int i = textShowIdx - 1; i >= 0; i--) {
+        SelectFont src = findActiveFontBefore(ops, textShowIdx);
+        if (src == null || src.getFontName() == null || src.getFontName().isEmpty()) return -1;
+        ops.addAt(textShowIdx + 1, new SelectFont(src.getFontName(), src.getSize()));
+        return textShowIdx + 1;
+    }
+
+    /** Finds the active font, skipping q/Q scopes that have already ended. */
+    private static SelectFont findActiveFontBefore(OperatorCollection ops, int endExclusive) {
+        int restoredScopes = 0;
+        for (int i = endExclusive - 1; i >= 0; i--) {
             Operator op = ops.getAt(i);
-            if (op instanceof SelectFont) {
-                SelectFont src = (SelectFont) op;
-                String name = src.getFontName();
-                if (name == null || name.isEmpty()) {
-                    return -1;
-                }
-                ops.addAt(textShowIdx + 1, new SelectFont(name, src.getSize()));
-                return textShowIdx + 1;
-            }
-            // Stop searching once we leave the current text object — there is
-            // no in-scope SelectFont before a BT, and any SelectFont before
-            // a prior ET applies to a different text object.
-            if (op instanceof BT || op instanceof ET) {
-                return -1;
+            if ("Q".equals(op.getName())) {
+                restoredScopes++;
+            } else if ("q".equals(op.getName())) {
+                if (restoredScopes > 0) restoredScopes--;
+            } else if (restoredScopes == 0 && op instanceof SelectFont) {
+                return (SelectFont) op;
             }
         }
-        return -1;
+        return null;
     }
 
     private static byte[] serializeOperators(OperatorCollection ops) {
@@ -1473,6 +2246,136 @@ public class TextFragment extends BaseParagraph {
                 + newText
                 + currentText.substring(start + oldText.length());
         return replaceTextOp(ops, idx, replaced);
+    }
+
+    /** Replaces a decoded range while preserving other character codes and TJ adjustments. */
+    private boolean replaceDecodedRangeInSingleOp(OperatorCollection ops, int idx, String oldText, String newText)
+            throws IOException {
+        return replaceDecodedRangeInSingleOp(ops, idx, oldText, newText, false);
+    }
+
+    private boolean replaceDecodedRangeInSingleOp(OperatorCollection ops, int idx, String oldText, String newText,
+                                                   boolean preserveAdvance) throws IOException {
+        if (oldText == null || oldText.isEmpty()) return false;
+        Operator op = ops.getAt(idx);
+        byte[] raw = rawOpBytes(op);
+        if (raw == null || raw.length == 0) return false;
+        int stride = 1;
+        if (sourceFont.isComposite()) {
+            if (!(sourceFont instanceof org.aspose.pdf.engine.font.Type0Font)) return false;
+            String encoding = ((org.aspose.pdf.engine.font.Type0Font) sourceFont).getEncodingName();
+            if (!"Identity-H".equals(encoding) && !"Identity-V".equals(encoding)
+                    && (encoding == null || !encoding.matches("Uni(?:GB|CNS|JIS|KS)-UCS2-(?:HW-)?[HV]"))) return false;
+            stride = 2;
+        }
+        if (raw.length % stride != 0) return false;
+        StringBuilder decoded = new StringBuilder();
+        int[] boundaries = new int[raw.length + 1];
+        java.util.Arrays.fill(boundaries, -1);
+        boundaries[0] = 0;
+        for (int i = 0; i < raw.length; i += stride) {
+            String glyph = sourceFont.decode(java.util.Arrays.copyOfRange(raw, i, i + stride));
+            if (glyph == null || glyph.isEmpty()) return false;
+            decoded.append(glyph);
+            boundaries[i + stride] = decoded.length();
+        }
+        String sourceText = oldText;
+        int decodedStart = findBestReplacementStart(decoded.toString(), sourceText);
+        if (decodedStart < 0) {
+            // Text search exposes RTL runs in logical order, whereas the PDF
+            // text-show operator may contain their visual order (§9.4.3).
+            // Resolve the corresponding raw code range before rewriting it.
+            String visualText = TextAbsorber.reverseRtlRuns(sourceText);
+            if (!visualText.equals(sourceText)) {
+                int visualStart = findBestReplacementStart(decoded.toString(), visualText);
+                if (visualStart >= 0) {
+                    sourceText = visualText;
+                    decodedStart = visualStart;
+                }
+            }
+        }
+        if (decodedStart < 0 && newText.isEmpty()) {
+            // Extraction may append a synthetic space for a TJ positioning
+            // gap. That space has no character code in the stream. Remove it
+            // only when the remaining text matches exactly at the recorded
+            // source offset; never clear the whole operator for this case.
+            int end = sourceText.length();
+            while (end > 0 && Character.isWhitespace(sourceText.charAt(end - 1))) {
+                end--;
+            }
+            if (end > 0 && end < sourceText.length()) {
+                String withoutSyntheticSpace = sourceText.substring(0, end);
+                if (decoded.indexOf(withoutSyntheticSpace, sourceTextStart) == sourceTextStart) {
+                    sourceText = withoutSyntheticSpace;
+                    decodedStart = sourceTextStart;
+                }
+            }
+        }
+        if (decodedStart < 0) return false;
+        int start = -1, end = -1;
+        for (int i = 0; i < boundaries.length; i++) {
+            if (boundaries[i] == decodedStart) start = i;
+            if (boundaries[i] == decodedStart + sourceText.length()) end = i;
+        }
+        if (start < 0 || end <= start) return false;
+        byte[] replacement = encodeReplacementText(newText).getBytes();
+        if (!"TJ".equals(op.getName()) && !preserveAdvance) {
+            java.io.ByteArrayOutputStream merged = new java.io.ByteArrayOutputStream();
+            merged.write(raw, 0, start);
+            merged.write(replacement, 0, replacement.length);
+            merged.write(raw, end, raw.length - end);
+            return setOpPayload(ops, idx, new PdfString(merged.toByteArray()));
+        }
+        List<PdfBase> operands = op.getOperands();
+        if (operands == null || operands.isEmpty()) return false;
+        PdfArray original;
+        if (operands.get(0) instanceof PdfArray && "TJ".equals(op.getName())) {
+            original = (PdfArray) operands.get(0);
+        } else if (preserveAdvance && op instanceof ShowText && operands.get(0) instanceof PdfString) {
+            original = new PdfArray();
+            original.add(operands.get(0));
+        } else {
+            return false;
+        }
+        PdfArray updated = new PdfArray();
+        int offset = 0;
+        boolean inserted = false;
+        for (int i = 0; i < original.size(); i++) {
+            PdfBase item = original.get(i);
+            if (!(item instanceof PdfString)) {
+                if (preserveAdvance || offset <= start || offset >= end) updated.add(item);
+                continue;
+            }
+            byte[] part = ((PdfString) item).getBytes();
+            int from = Math.max(start, offset), to = Math.min(end, offset + part.length);
+            if (from >= to) {
+                updated.add(item);
+            } else {
+                java.io.ByteArrayOutputStream merged = new java.io.ByteArrayOutputStream();
+                merged.write(part, 0, from - offset);
+                if (!inserted) { merged.write(replacement, 0, replacement.length); inserted = true; }
+                if (preserveAdvance) {
+                    if (merged.size() > 0) updated.add(new PdfString(merged.toByteArray()));
+                    merged.reset();
+                    TextState state = getTextState();
+                    double size = sourceTfSize > 0 ? sourceTfSize : state.getFontSize();
+                    if (size <= 0) return false;
+                    String removed = new String(part, from - offset, to - from, StandardCharsets.ISO_8859_1);
+                    double advance = glyphAdvanceTextSpace(removed, size,
+                            state.getCharacterSpacing(), state.getWordSpacing());
+                    // ISO 32000-1, 9.4.3: a negative TJ number advances text.
+                    updated.add(new PdfFloat(-advance * 1000.0 / size));
+                }
+                merged.write(part, to - offset, part.length - (to - offset));
+                if (merged.size() > 0) updated.add(new PdfString(merged.toByteArray()));
+            }
+            offset += part.length;
+        }
+        if (!inserted) return false;
+        List<PdfBase> newOperands = new ArrayList<>(operands);
+        newOperands.set(0, updated);
+        ops.setAt(idx, new SetGlyphsPositionShowText(newOperands));
+        return true;
     }
 
     /**
@@ -1963,6 +2866,16 @@ public class TextFragment extends BaseParagraph {
     }
 
     /**
+     * Returns the original fragment text state for inherited layout properties.
+     * The state remains available when callers replace the initial segment.
+     *
+     * @return the original text state
+     */
+    public TextState getInitialTextState() {
+        return initialTextState;
+    }
+
+    /**
      * Adds a text segment.
      *
      * @param segment the segment to add
@@ -2080,6 +2993,20 @@ public class TextFragment extends BaseParagraph {
      */
     public void setCharXPositions(double[] charXPositions) {
         this.charXPositions = charXPositions;
+    }
+
+    /** Returns verified ink bounds for each character, when available.
+     * @return per-character minimum X, maximum X, minimum Y, maximum Y, or null
+     */
+    public double[][] getCharacterInkXBounds() {
+        return characterInkXBounds;
+    }
+
+    /** Records verified ink bounds supplied by the extractor.
+     * @param bounds per-character minimum X, maximum X, minimum Y, maximum Y, or null
+     */
+    public void setCharacterInkXBounds(double[][] bounds) {
+        this.characterInkXBounds = bounds;
     }
 
     /**

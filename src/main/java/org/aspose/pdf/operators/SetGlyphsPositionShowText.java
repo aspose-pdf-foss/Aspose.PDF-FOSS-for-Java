@@ -3,9 +3,12 @@ package org.aspose.pdf.operators;
 import org.aspose.pdf.engine.pdfobjects.PdfArray;
 import org.aspose.pdf.engine.pdfobjects.PdfBase;
 import org.aspose.pdf.engine.pdfobjects.PdfString;
+import org.aspose.pdf.engine.pdfobjects.PdfInteger;
+import org.aspose.pdf.engine.pdfobjects.PdfFloat;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -62,6 +65,65 @@ public class SetGlyphsPositionShowText extends TextShowOperator {
         return null;
     }
 
+    /**
+     * Returns the text strings and position adjustments in the TJ operand.
+     * A number immediately following a string is associated with that string;
+     * an otherwise unassociated number is returned as a numeric entry.
+     * Text represents the original font character-code bytes as ISO-8859-1;
+     * decoding those codes to Unicode requires the active font.
+     *
+     * @return the glyph positions in operand order
+     * @throws IllegalStateException if the operand contains an invalid element
+     */
+    public List<GlyphPosition> getGlyphPositions() {
+        PdfArray array = getArray();
+        if (array == null) {
+            return Collections.emptyList();
+        }
+        List<GlyphPosition> result = new ArrayList<>();
+        for (int i = 0; i < array.size(); i++) {
+            PdfBase value = array.get(i);
+            if (value instanceof PdfString) {
+                // TJ strings contain font character codes, not document text strings.
+                String text = new String(((PdfString) value).getBytes(), StandardCharsets.ISO_8859_1);
+                if (i + 1 < array.size() && isNumber(array.get(i + 1))) {
+                    result.add(new GlyphPosition(text, numberValue(array.get(++i))));
+                } else {
+                    result.add(new GlyphPosition(text));
+                }
+            } else if (isNumber(value)) {
+                result.add(new GlyphPosition(numberValue(value)));
+            } else {
+                throw new IllegalStateException("Invalid TJ array element at index " + i);
+            }
+        }
+        return Collections.unmodifiableList(result);
+    }
+
+    /**
+     * Returns the concatenated text strings, ignoring position adjustments.
+     *
+     * @return the operator's text
+     */
+    public String getText() {
+        StringBuilder text = new StringBuilder();
+        for (GlyphPosition position : getGlyphPositions()) {
+            if (position.isText()) {
+                text.append(position.getText());
+            }
+        }
+        return text.toString();
+    }
+
+    private static boolean isNumber(PdfBase value) {
+        return value instanceof PdfInteger || value instanceof PdfFloat;
+    }
+
+    private static double numberValue(PdfBase value) {
+        return value instanceof PdfInteger ? ((PdfInteger) value).longValue()
+                : ((PdfFloat) value).doubleValue();
+    }
+
     private static List<PdfBase> buildOperands(GlyphPosition[] positions) {
         if (positions == null) {
             throw new IllegalArgumentException("Positions must not be null");
@@ -72,7 +134,7 @@ public class SetGlyphsPositionShowText extends TextShowOperator {
                 String text = gp.getText();
                 array.add(new PdfString(
                         text != null ? text.getBytes(StandardCharsets.ISO_8859_1) : new byte[0]));
-                if (gp.getAdjustment() != 0) {
+                if (gp.isUsePosition()) {
                     array.add(num(gp.getAdjustment()));
                 }
             } else {

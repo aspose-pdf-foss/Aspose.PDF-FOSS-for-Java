@@ -39,6 +39,14 @@ public class BorderInfo {
         applySide(side, info);
     }
 
+    /** Creates a border with the default line width and the specified color.
+     * @param side the side or sides to draw
+     * @param color the border color
+     */
+    public BorderInfo(BorderSide side, Color color) {
+        this(side, 1.0, color);
+    }
+
     /**
      * Creates a BorderInfo that applies the given color and width to the specified sides.
      *
@@ -67,7 +75,7 @@ public class BorderInfo {
         if (side == null || side == BorderSide.None) {
             return;
         }
-        if (side == BorderSide.All) {
+        if (side == BorderSide.All || side == BorderSide.Box) {
             this.top = info;
             this.bottom = info;
             this.left = info;

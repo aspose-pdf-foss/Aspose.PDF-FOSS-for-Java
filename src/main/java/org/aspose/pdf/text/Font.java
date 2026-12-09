@@ -10,6 +10,7 @@ public class Font {
 
     private String name;
     private boolean isEmbedded;
+    private boolean embeddingExplicitlySet;
     private boolean isSubset;
     private byte[] fontData;
     private String fontFilePath;
@@ -45,6 +46,27 @@ public class Font {
     }
 
     /**
+     * Reports whether this font name is installed in the current system font
+     * environment. Embedded font data alone does not imply installation.
+     *
+     * @return {@code true} when an installed font or font family has this name
+     */
+    public boolean isAccessible() {
+        if (name == null || name.trim().isEmpty()) {
+            return false;
+        }
+        for (java.awt.Font font : java.awt.GraphicsEnvironment
+                .getLocalGraphicsEnvironment().getAllFonts()) {
+            if (name.equalsIgnoreCase(font.getFontName(java.util.Locale.ROOT))
+                    || name.equalsIgnoreCase(font.getFamily(java.util.Locale.ROOT))
+                    || name.equalsIgnoreCase(font.getPSName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Sets the font name.
      *
      * @param name the font name
@@ -63,6 +85,35 @@ public class Font {
     }
 
     /**
+     * Returns whether the caller explicitly set the embedding flag.
+     *
+     * @return true if {@link #setEmbedded(boolean)} was called
+     */
+    public boolean hasExplicitEmbeddingChoice() {
+        return embeddingExplicitlySet;
+    }
+
+    // Keep an automatic decision distinct from a later explicit user choice.
+    void markAutomaticallyEmbedded() {
+        isEmbedded = true;
+    }
+
+    boolean hasGlyphs(String text) {
+        org.aspose.pdf.engine.font.ttf.TrueTypeReader reader = ttReader();
+        if (reader == null) {
+            return false;
+        }
+        for (int i = 0; i < text.length(); ) {
+            int codePoint = text.codePointAt(i);
+            if (reader.getGlyphId(codePoint) == 0) {
+                return false;
+            }
+            i += Character.charCount(codePoint);
+        }
+        return true;
+    }
+
+    /**
      * Sets whether this font is embedded in the PDF.
      * <p>
      * Clearing the embedded flag also clears {@link #isSubset() subset}:
@@ -75,6 +126,7 @@ public class Font {
      * @param embedded {@code true} to mark as embedded
      */
     public void setEmbedded(boolean embedded) {
+        embeddingExplicitlySet = true;
         boolean wasEmbedded = this.isEmbedded;
         this.isEmbedded = embedded;
         if (!embedded) {

@@ -117,6 +117,42 @@ public class AbsorberTest {
     }
 
     @Test
+    public void testMarkupParagraphPreservesSourceSpaces() {
+        MarkupParagraph paragraph = new MarkupParagraph();
+        paragraph.addFragment(new TextFragment("first"));
+        paragraph.addFragment(new TextFragment(" "));
+        paragraph.addFragment(new TextFragment("second "));
+        paragraph.addFragment(new TextFragment("third"));
+        assertEquals("first second third", paragraph.getText());
+    }
+
+    @Test
+    public void markupParagraphJoinsTouchingWordFragmentsButKeepsRealGapsAndLines() {
+        MarkupParagraph paragraph = new MarkupParagraph();
+        TextFragment first = new TextFragment("provid");
+        first.getTextState().setFontSize(12);
+        first.setPosition(new Position(10, 100));
+        first.setRectangle(new Rectangle(10, 98, 40, 110));
+        TextFragment second = new TextFragment("ing");
+        second.getTextState().setFontSize(12);
+        second.setPosition(new Position(40, 100));
+        second.setRectangle(new Rectangle(40, 98, 55, 110));
+        TextFragment third = new TextFragment("space");
+        third.getTextState().setFontSize(12);
+        third.setPosition(new Position(60, 100));
+        third.setRectangle(new Rectangle(60, 98, 85, 110));
+        TextFragment nextLine = new TextFragment("next");
+        nextLine.getTextState().setFontSize(12);
+        nextLine.setPosition(new Position(10, 85));
+        nextLine.setRectangle(new Rectangle(10, 83, 30, 95));
+        paragraph.addFragment(first);
+        paragraph.addFragment(second);
+        paragraph.addFragment(third);
+        paragraph.addFragment(nextLine);
+        assertEquals("providing space next", paragraph.getText());
+    }
+
+    @Test
     public void testMarkupSectionParagraphs() {
         MarkupSection section = new MarkupSection();
         assertTrue(section.getParagraphs().isEmpty());

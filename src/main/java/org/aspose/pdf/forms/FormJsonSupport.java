@@ -89,6 +89,83 @@ public final class FormJsonSupport {
         return b.toString();
     }
 
+    /** Serializes one XFA field as its nested SOM path and terminal value. */
+    static String xfaFieldToJson(String fullName, int flags, String value, boolean indented) {
+        String[] path = fullName.split("\\.");
+        StringBuilder out = new StringBuilder();
+        out.append('[');
+        appendXfaField(out, path, 0, flags, value, indented, 1);
+        if (indented) out.append('\n');
+        return out.append(']').toString();
+    }
+
+    private static void appendXfaField(StringBuilder out, String[] path, int index,
+                                       int flags, String value, boolean pretty, int depth) {
+        if (pretty) { out.append('\n'); for (int i = 0; i < depth; i++) out.append("  "); }
+        out.append('{');
+        if (pretty) out.append('\n');
+        if (pretty) for (int i = 0; i < depth + 1; i++) out.append("  ");
+        out.append("\"Name\":").append(pretty ? " \"" : "\"").append(escape(path[index])).append('"');
+        out.append(','); if (pretty) out.append('\n');
+        if (pretty) for (int i = 0; i < depth + 1; i++) out.append("  ");
+        if (index + 1 < path.length) {
+            out.append("\"ChildFields\":").append(pretty ? " [" : "[");
+            appendXfaField(out, path, index + 1, flags, value, pretty, depth + 2);
+            if (pretty) { out.append('\n'); for (int i = 0; i < depth + 1; i++) out.append("  "); }
+            out.append(']');
+        } else {
+            out.append("\"Flags\":").append(pretty ? " " : "").append(flags).append(',');
+            if (pretty) { out.append('\n'); for (int i = 0; i < depth + 1; i++) out.append("  "); }
+            out.append("\"Value\":").append(pretty ? " \"" : "\"").append(escape(value)).append('"');
+        }
+        if (pretty) { out.append('\n'); for (int i = 0; i < depth; i++) out.append("  "); }
+        out.append('}');
+    }
+
+    /** Serializes dynamic XFA dataset elements, retaining sibling instance indices. */
+    public static String xfaDataToJson(org.w3c.dom.Document datasets, boolean indented) {
+        if (datasets == null) return "[]";
+        org.w3c.dom.NodeList roots = datasets.getElementsByTagNameNS("http://www.xfa.org/schema/xfa-data/1.0/", "data");
+        if (roots.getLength() == 0) return "[]";
+        StringBuilder out = new StringBuilder("[");
+        appendXfaChildren(out, roots.item(0), indented, 1);
+        if (indented && out.length() > 1) out.append('\n');
+        return out.append(']').toString();
+    }
+
+    private static void appendXfaChildren(StringBuilder out, org.w3c.dom.Node parent,
+                                          boolean pretty, int depth) {
+        if (depth > 256) throw new IllegalArgumentException("XFA data nesting exceeds 256 levels");
+        java.util.Map<String, Integer> indices = new java.util.HashMap<>();
+        boolean first = true;
+        for (org.w3c.dom.Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
+            if (node.getNodeType() != org.w3c.dom.Node.ELEMENT_NODE) continue;
+            String local = node.getLocalName() != null ? node.getLocalName() : node.getNodeName();
+            int index = indices.getOrDefault(local, 0);
+            indices.put(local, index + 1);
+            if (!first) out.append(',');
+            first = false;
+            if (pretty) { out.append('\n'); for (int i = 0; i < depth; i++) out.append("  "); }
+            out.append("{\"Name\":").append(pretty ? " \"" : "\"")
+                    .append(escape(local)).append('[').append(index).append("]\",");
+            boolean hasChildren = false;
+            for (org.w3c.dom.Node child = node.getFirstChild(); child != null; child = child.getNextSibling()) {
+                if (child.getNodeType() == org.w3c.dom.Node.ELEMENT_NODE) { hasChildren = true; break; }
+            }
+            if (pretty) out.append(' ');
+            if (hasChildren) {
+                out.append("\"ChildFields\":").append(pretty ? " [" : "[");
+                appendXfaChildren(out, node, pretty, depth + 1);
+                if (pretty) { out.append('\n'); for (int i = 0; i < depth; i++) out.append("  "); }
+                out.append(']');
+            } else {
+                out.append("\"Value\":").append(pretty ? " \"" : "\"")
+                        .append(escape(node.getTextContent())).append('"');
+            }
+            out.append('}');
+        }
+    }
+
     // ─── Minimal JSON parser (objects, arrays, strings, numbers, literals) ───
 
     /** Parses a JSON document into Java objects (Map/List/String/Double/Boolean/null). */

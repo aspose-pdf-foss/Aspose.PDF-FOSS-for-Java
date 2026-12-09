@@ -147,7 +147,8 @@ public class HtmlToPdfTest {
             "<html><body><p style=\"font-size:20px\">Large</p></body></html>");
         Page page = doc.getPages().get(1);
         TextFragment tf = (TextFragment) page.getParagraphs().get(0);
-        assertEquals(20.0, tf.getTextState().getFontSize(), 0.01);
+        // 20 CSS pixels at 96 dpi correspond to 15 PDF points.
+        assertEquals(15.0, tf.getTextState().getFontSize(), 0.01);
     }
 
     @Test

@@ -162,6 +162,39 @@ public class PdfSignatureTest {
     }
 
     @Test
+    public void testVerifyDocumentRejectsTamperedSignedBytes() throws Exception {
+        byte[] signedPdf = createSignedPdf("Sig1", "Test", "Location");
+
+        // Determine a byte that is covered by the signature, then alter it.
+        Document signedDocument = new Document(new ByteArrayInputStream(signedPdf));
+        SignatureField signatureField = null;
+        for (Field field : signedDocument.getForm()) {
+            if (field instanceof SignatureField && ((SignatureField) field).isSigned()) {
+                signatureField = (SignatureField) field;
+                break;
+            }
+        }
+        assertNotNull(signatureField, "Signed document should contain a signature field");
+        int[] byteRange = signatureField.getByteRange();
+        assertNotNull(byteRange, "Signature should expose a byte range");
+        assertEquals(4, byteRange.length, "Signature byte range should have four entries");
+        signedDocument.close();
+
+        byte[] tamperedPdf = signedPdf.clone();
+        int tamperOffset = byteRange[0] + 5;
+        tamperedPdf[tamperOffset] ^= 0x01;
+
+        Document tamperedDocument = new Document(new ByteArrayInputStream(tamperedPdf));
+        PdfSigner signer = new PdfSigner();
+        List<SignatureVerificationResult> results = signer.verify(tamperedDocument);
+        tamperedDocument.close();
+
+        assertFalse(results.isEmpty(), "Tampered document should still expose its signature");
+        assertFalse(results.get(0).isValid(),
+                "A signature must be invalid when a covered PDF byte is tampered with");
+    }
+
+    @Test
     public void testVerifyTamperedPdfFails() throws Exception {
         byte[] signedPdf = createSignedPdf("Sig1", "Test", "Location");
 

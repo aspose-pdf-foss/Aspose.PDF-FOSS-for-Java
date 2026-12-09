@@ -224,9 +224,10 @@ public class TableAbsorber {
                 result.add(table);
             }
         }
-        // Top-to-bottom page order, matching visual reading order.
+        // Top-to-bottom, then left-to-right for tables on the same line.
         result.sort(Comparator.comparingDouble(
-                (AbsorbedTable t) -> -(t.getRectangle() != null ? t.getRectangle().getURY() : 0)));
+                (AbsorbedTable t) -> -(t.getRectangle() != null ? t.getRectangle().getURY() : 0))
+                .thenComparingDouble(t -> t.getRectangle() != null ? t.getRectangle().getLLX() : 0));
         return result;
     }
 
@@ -748,7 +749,11 @@ public class TableAbsorber {
                     }
                 }
             }
-            table.addRow(row);
+            // A horizontal rule may introduce a grid band entirely covered by
+            // cells spanning from above. Such a band has no row of its own.
+            if (!row.getCellList().isEmpty()) {
+                table.addRow(row);
+            }
         }
         double tblMinX = Math.min(vLevels.get(0), vLevels.get(vLevels.size() - 1));
         double tblMaxX = Math.max(vLevels.get(0), vLevels.get(vLevels.size() - 1));
