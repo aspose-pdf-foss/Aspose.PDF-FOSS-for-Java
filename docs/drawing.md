@@ -8,7 +8,7 @@ fill color, line width, dash pattern), and the canvas enforces an optional
 container-bounds constraint that throws `BoundsOutOfRangeException` when a shape
 does not fit.
 
-This page targets Java 11+ and version 26.7. The library has zero third-party
+This page targets Java 11+. The library has zero third-party
 dependencies. All public types live under `org.aspose.pdf` and its subpackages.
 
 > Scope note (read first). In this release the drawing package is a geometry and

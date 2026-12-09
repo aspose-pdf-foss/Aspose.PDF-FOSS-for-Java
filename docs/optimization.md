@@ -7,7 +7,7 @@ handful of glyphs are used. This library reduces file size through
 `org.aspose.pdf.Document.optimizeResources()` and the
 `org.aspose.pdf.optimization.OptimizationOptions` class.
 
-All APIs are in the `org.aspose.pdf` root package (version 26.7, Java 11+, zero
+All APIs are in the `org.aspose.pdf` root package (Java 11+, zero
 third-party dependencies). Optimization is a two-step operation: you call
 `optimizeResources()` to *stage* the passes, then `save()` to write the smaller
 file. Page indices are 1-based.

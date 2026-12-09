@@ -2,7 +2,7 @@
 
 This guide shows how to build a PDF document in memory — pages, paragraphs, text
 fragments, tables, floating boxes, headers/footers, stamps, and watermarks — and
-write it to disk. It targets **version 26.7** of the library, requires **Java 11+**,
+write it to disk. It requires **Java 11+**,
 uses the root package `org.aspose.pdf`, and has **zero third-party dependencies**.
 
 Every code block below compiles against the public API. All page indices are
@@ -602,6 +602,6 @@ public class Invoice {
 ## See also
 
 - [Extracting and searching text](./text-extraction.md)
-- [Working with tables](./tables.md)
+- [Tables in this guide](#build-a-table)
 - [Annotations and stamps](./annotations.md)
-- [Saving and export formats](./saving.md)
+- [Saving and export formats](./conversion.md)

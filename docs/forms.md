@@ -128,6 +128,31 @@ try (Document doc = new Document("form-filled.pdf")) {
 
 Flattening is one-way; the resulting PDF is no longer editable as a form.
 
+## Import and export form data as XML
+
+The `org.aspose.pdf.facades.Form` facade can export field values to an XML
+stream and import them into a bound PDF. Save after importing to persist the
+changes. The facade also has `fillField(String, String[])` for multi-select
+list values.
+
+```java
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import org.aspose.pdf.facades.Form;
+
+try (Form form = new Form("input.pdf");
+     FileOutputStream xml = new FileOutputStream("fields.xml")) {
+    form.exportXml(xml);
+}
+try (Form form = new Form("input.pdf", "filled.pdf");
+     FileInputStream xml = new FileInputStream("fields.xml")) {
+    form.importXml(xml);
+    if (!form.save()) {
+        throw new IllegalStateException("Could not save filled PDF");
+    }
+}
+```
+
 ## Reading XFA (XML Forms Architecture) data
 
 Modern AcroForms may carry an XFA layer. The XFA can be retrieved as XML:

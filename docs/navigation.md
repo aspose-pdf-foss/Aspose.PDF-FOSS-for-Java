@@ -1,6 +1,6 @@
 # Navigation: Bookmarks, Destinations, Actions, and Links
 
-This guide covers document navigation with the FOSS PDF library (version 26.7,
+This guide covers document navigation with the FOSS PDF library (
 Java 11+, root package `org.aspose.pdf`, zero third-party dependencies):
 
 - **Bookmarks (outlines)** — the collapsible tree shown in a viewer's sidebar.

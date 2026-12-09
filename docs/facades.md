@@ -29,7 +29,7 @@ Conventions used throughout this package:
   same operation but capture the exception instead of logging-and-returning; use
   `getLastException()` on `PdfFileEditor` to inspect it.
 
-- Version: 26.7 · Java 11+ · root package `org.aspose.pdf` · zero third-party
+- Java 11+ · root package `org.aspose.pdf` · zero third-party
   dependencies.
 
 ---
@@ -74,8 +74,8 @@ editor.extract("merged.pdf", 2, 4, "pages_2_to_4.pdf");
 editor.delete("merged.pdf", new int[]{1, 5}, "trimmed.pdf");
 ```
 
-> **Note:** `makeNUp(...)` is a stub and returns `false`. `makeBooklet(...)` produces
-> a best-effort landscape imposition. See [page operations below](#notes--limitations).
+> `makeNUp(...)` supports grid imposition with file and stream overloads.
+> Check the returned boolean and verify the resulting layout.
 
 See also [page-operations.md](page-operations.md) for merge/split/rotate/resize walkthroughs and the `PageCollection` API.
 
@@ -549,8 +549,7 @@ See also [rasterization.md](rasterization.md).
 
 ## Notes & limitations
 
-- **Not implemented / partial on `PdfFileEditor`:** `makeNUp(...)` is a stub and
-  returns `false`. `makeBooklet(...)` performs a best-effort landscape imposition
+- **Partial on `PdfFileEditor`:** `makeBooklet(...)` performs a best-effort landscape imposition
   rather than a full print-shop booklet layout. `setCopyLogicalStructure(true)`
   currently only propagates the `/MarkInfo` "Marked=true" hint — a full
   cross-document `/StructTreeRoot` merge is not performed.

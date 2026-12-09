@@ -11,10 +11,15 @@ private keys are therefore loaded with the standard Java `java.security.KeyStore
 API — most commonly from a PKCS#12 (`.pfx` / `.p12`) file. The `Signature`
 subclasses (`PKCS7Detached`, `PKCS7`, `PKCS1`) wrap a `KeyStore` for you.
 
-- Version 26.7, Java 11+
+- Java 11+
 - Root package: `org.aspose.pdf` (facade in `org.aspose.pdf.facades`, signature
   types in `org.aspose.pdf.forms`)
 - Page indices are **1-based**.
+
+Verification uses the signed file bytes and detects changes to signed content.
+A failed `PdfFileSignature` rebind does not leave the previous document bound.
+Cryptographic verification does not by itself establish certificate trust or
+revocation status; see the limitations below.
 
 ## Key classes
 

@@ -42,7 +42,9 @@ Page indices are **1-based**. Calling `absorber.reset()` between pages discards 
 
 ### Extraction options
 
-`TextExtractionOptions` controls how text is reconstructed from glyph positions. The default (`Pure`) extracts raw glyph runs; `Raw` and other modes may be added in future releases.
+`TextExtractionOptions` controls how text is reconstructed. `Pure` attempts to
+reconstruct visual layout and spacing; `Raw` follows content-stream order.
+Results depend on the document's fonts, encoding and positioning.
 
 ```java
 import org.aspose.pdf.text.TextAbsorber;
@@ -52,6 +54,11 @@ TextExtractionOptions options = new TextExtractionOptions(
     TextExtractionOptions.TextFormattingMode.Pure);
 TextAbsorber absorber = new TextAbsorber(options);
 ```
+
+For an empty search phrase, `TextFragmentAbsorber.getText()` normally uses the
+same formatting-aware extraction as `TextAbsorber`. With an area filter and
+matching fragments, it instead joins the selected fragments compactly in visual
+order. Use `getTextFragments()` when individual positions are needed.
 
 ## TextFragmentAbsorber: search for specific strings
 

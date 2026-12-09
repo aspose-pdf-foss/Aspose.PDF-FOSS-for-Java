@@ -7,7 +7,7 @@ form into ordinary editable AcroForm fields, render/paginate the XFA layout onto
 PDF pages, and flatten a form.
 
 All types below are in `org.aspose.pdf` and its `org.aspose.pdf.forms` /
-`org.aspose.pdf.forms.xfa` subpackages. Version 26.7; Java 11+; zero third-party
+`org.aspose.pdf.forms.xfa` subpackages. Java 11+; zero third-party
 dependencies. XFA field paths use the dotted SOM (Scripting Object Model) syntax,
 for example `form1.Page1.TextField1` or the fully-indexed
 `form1[0].Page1[0].TextField1[0]` — both are accepted.

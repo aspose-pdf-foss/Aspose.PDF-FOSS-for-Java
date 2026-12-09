@@ -5,7 +5,7 @@ PDF. This page covers the two ways to do page-level work: the low-level
 `PageCollection` API on `Document` (fine-grained control) and the
 `PdfFileEditor` facade (one-call helpers for common file-to-file workflows).
 
-- Version 26.7; Java 11+.
+- Java 11+.
 - Root package: `org.aspose.pdf`; the facade lives in `org.aspose.pdf.facades`.
 - Zero third-party dependencies (only `java.*`, `javax.crypto`, `javax.imageio`).
 - Page indices are **1-based**: `getPages().get(1)` is the first page.
@@ -403,8 +403,9 @@ margins sum to the page size. Percentage values resolve against the page's width
 - **`setCopyLogicalStructure` is partial.** When enabled during `concatenate`, it
   only propagates the `/MarkInfo` "Marked=true" hint; a full cross-document
   `/StructTreeRoot` merge is not performed.
-- **`makeBooklet` is implemented; `makeNUp` is not.** `makeNUp` currently logs a
-  warning and returns `false`. `addPageBreak` splits a page into two halves by
+- **Imposition:** `makeNUp` arranges pages in a grid and supports file and stream
+  overloads. `makeBooklet` is also available; verify complex print layouts.
+  `addPageBreak` splits a page into two halves by
   cropping the media box (both halves reference the same content), which is a
   faithful approximation rather than a content re-layout.
 - **Concatenation merges attachments and (optionally) outlines.** Embedded files

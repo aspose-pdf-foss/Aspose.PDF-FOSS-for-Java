@@ -11,7 +11,7 @@ Every format conversion here flows through a shared intermediate representation 
 - **SDM → PDF**: paginate and lay out the model with `SdmPdfLayout`.
 - **SDM → HTML/DOCX/XLSX/Markdown**: serialize the model to the target markup.
 
-**What fidelity to expect.** These conversions reproduce *content and structure* — text, headings, paragraphs, lists, tables, images, hyperlinks, and page geometry — faithfully. They are not pixel-perfect renderers: a converted document is a re-flowed structured copy, not a photograph. Vector graphics (charts, plots, filled shapes) have no equivalent in HTML/DOCX markup and are rasterized to embedded images when the relevant option is enabled (on by default). For a pixel-exact image of a page, rasterize it instead (see [rasterization.md](rasterization.md)).
+**What fidelity to expect.** Conversion attempts to preserve content and structure — text, headings, lists, tables, images, hyperlinks, and page geometry — but fidelity depends on the source and conversion path. Reflowed output is not pixel-perfect. Vector graphics can be rasterized to embedded images when the relevant option is enabled. For a page image, see [rasterization.md](rasterization.md).
 
 The entry points are uniform: **save** is selected by the runtime type of a `SaveOptions` subclass (or a `SaveFormat` enum value), and **load** is selected by the runtime type of a `LoadOptions` subclass passed to the `Document` constructor.
 
@@ -177,6 +177,14 @@ try (Document doc = new Document("page.html", options)) {
 
 The CSS-aware SDM pipeline is used by default. `HtmlLoadOptions.setUseSdmPipeline(false)` forces the older DOM-based converter, which does not resolve full stylesheets — leave the default (`true`) unless you have a specific reason.
 
+CSS support is partial. Recent work improved stylesheet ordering and imports,
+parts of selectors and the cascade, page rules, pagination, and simple TrueType
+`@font-face` resources. Complex table fragmentation, selectors and layout still
+have compatibility gaps. Test representative documents, including saved PDF
+page counts, geometry and visual appearance. `HtmlFragment` in generated
+paragraphs and table cells has a plain-text fallback that strips markup and CSS;
+its behavior should not be equated with the full HTML loading pipeline.
+
 ---
 
 
@@ -199,7 +207,7 @@ try (Document doc = new Document("report.pdf")) {
 
 ### The DocFormat setting
 
-`DocSaveOptions.setFormat(DocFormat)` accepts both `DocFormat.DocX` (default) and `DocFormat.Doc`. Note the FOSS writer emits **OOXML only**: requesting `DocFormat.Doc` (or `SaveFormat.Doc`) is accepted for API compatibility but produces the same `.docx`-structured package — there is no binary Word 97 serializer.
+`DocSaveOptions.setFormat(DocFormat)` accepts `DocFormat.DocX` (default) and `DocFormat.Doc`. The writer supports OOXML only. Saving with `DocFormat.Doc` or `SaveFormat.Doc` throws `UnsupportedOperationException`; there is no binary Word 97 serializer.
 
 ```java
 import org.aspose.pdf.Document;
@@ -207,8 +215,8 @@ import org.aspose.pdf.DocSaveOptions;
 
 try (Document doc = new Document("input.pdf")) {
     DocSaveOptions options = new DocSaveOptions();
-    options.setFormat(DocSaveOptions.DocFormat.Doc); // served as OOXML
-    doc.save("input.doc", options);
+    options.setFormat(DocSaveOptions.DocFormat.DocX);
+    doc.save("input.docx", options);
 }
 ```
 
@@ -423,11 +431,11 @@ Likewise, `new Document(String, LoadOptions)` dispatches on the load-options typ
 
 - **Fidelity is structural, not pixel-exact.** Conversions preserve content, structure, images, and page geometry — not the exact rendered appearance. For an exact page image, rasterize instead (see [rasterization.md](rasterization.md)).
 - **Vector graphics** (charts, plots, filled shapes, 3D previews) have no HTML/DOCX equivalent. They are rendered to PNG and emitted as `<img>` / embedded images when `setRasterizeVectorGraphics(true)` is set (the default). With it off, only the text labels of such regions survive.
-- **No binary `.doc` output.** `SaveFormat.Doc` and `DocSaveOptions.DocFormat.Doc` are accepted for API compatibility but always produce an OOXML (`.docx`) package. Legacy `.doc` is supported for *input* only.
+- **No binary `.doc` output.** `SaveFormat.Doc` and `DocSaveOptions.DocFormat.Doc` are rejected. Legacy `.doc` is supported for *input* only.
 - **XLSX output is always OOXML.** `ExcelSaveOptions.ExcelFormat` values `XmlSpreadSheet2003`, `CSV`, and `ODS` are accepted for API compatibility but always produce an `.xlsx` package.
 - **Live XLSX forms recalculate only in forms-capable viewers.** With `ExcelLoadOptions.setInteractiveForms(true)`, formula fields recompute via embedded PDF JavaScript in Adobe Acrobat / Foxit; other viewers show the baked-in values. Unsupported formula functions fall back to the last static value.
 - **Markdown is a CommonMark/GFM subset.** The importer covers headings, paragraphs, lists, tables, emphasis, code, links, images, blockquotes, and footnotes; exotic HTML-in-Markdown and raw inline HTML are not fully reproduced.
-- **`SaveFormat.Xml` is not implemented.** The enum value exists for API compatibility, but there is no XML serializer; `save(path, SaveFormat.Xml)` falls through to writing a plain PDF. Do not rely on it for XML export.
+- **`SaveFormat.Xml` is not implemented.** Saving with it throws `UnsupportedOperationException`; it does not write a PDF in its place.
 - **Many `HtmlSaveOptions` / `DocSaveOptions` knobs are stored but inert.** Properties such as font-saving modes, letters-positioning methods, anti-aliasing processing, and several DPI/proximity tuning values are accepted so option-setting code ports cleanly, but do not currently change the output. Each such property documents this in its Javadoc.
 - **HTML loading uses the SDM pipeline by default** (`HtmlLoadOptions.setUseSdmPipeline(true)`), which resolves the CSS cascade. The legacy DOM converter (`setUseSdmPipeline(false)`) drops stylesheets and is not recommended.
 - **Network fetching is opt-in.** External `http:`/`https:` resources are only loaded when `HtmlLoadOptions.setAllowNetworkResources(true)` is set.

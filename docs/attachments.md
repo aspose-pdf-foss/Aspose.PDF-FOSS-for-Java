@@ -1,6 +1,6 @@
 # File Attachments
 
-OpenPDF (version 26.7, Java 11+, root package `org.aspose.pdf`, zero third-party
+OpenPDF (Java 11+, root package `org.aspose.pdf`, zero third-party
 dependencies) can embed arbitrary files inside a PDF and read them back out.
 Two mechanisms exist:
 

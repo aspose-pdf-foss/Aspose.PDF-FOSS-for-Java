@@ -136,6 +136,44 @@ for (Annotation a : page.getAnnotations()) {
 }
 ```
 
+## Applying a redaction
+
+`RedactionAnnotation.redact()` removes supported content in the annotation's
+rectangle, paints the redaction and removes the annotation. It requests a
+history-free full rewrite on the next save. Unsupported content is rejected
+instead of being reported as successfully removed.
+
+Use the overload with options to detect retained shared resources:
+
+```java
+import org.aspose.pdf.Document;
+import org.aspose.pdf.Page;
+import org.aspose.pdf.Rectangle;
+import org.aspose.pdf.annotations.RedactionAnnotation;
+import org.aspose.pdf.annotations.RedactionOptions;
+import org.aspose.pdf.annotations.RedactionResult;
+
+try (Document doc = new Document("input.pdf")) {
+    Page page = doc.getPages().get(1);
+    RedactionAnnotation redaction = new RedactionAnnotation(
+        page, new Rectangle(100, 600, 300, 620));
+    page.getAnnotations().add(redaction);
+    RedactionResult result = redaction.redact(new RedactionOptions());
+    if (result.isSharedContentRetained()) {
+        System.out.println("Other uses of a shared resource retain content.");
+    }
+    doc.save("redacted.pdf");
+}
+```
+
+The default scope covers the selected placement only. Other uses of a shared
+form or image can retain the original content; independently duplicated content
+is not detected by the result. Inspect and process all required placements.
+Only verified classes of text, paths, forms and images are supported; shared
+images inside forms and other unverified cases are rejected. `ALL_USES` is not
+implemented and is rejected before modification. The no-argument overload
+discards the shared-resource result. Verify the saved document for your case.
+
 ## Removing annotations
 
 ```java

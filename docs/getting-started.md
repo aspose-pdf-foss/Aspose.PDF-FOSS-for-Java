@@ -18,7 +18,7 @@ cd Aspose.PDF-FOSS-for-Java
 mvn clean install
 ```
 
-This compiles, tests, and installs `aspose-pdf-26.8.jar` into your local Maven repository (`~/.m2/repository/org/aspose/aspose-pdf/26.8/`). From that point any local Maven project can depend on it.
+For the current source POM, this compiles, tests, and installs `aspose-pdf-26.12.jar` into your local Maven repository (`~/.m2/repository/org/aspose/aspose-pdf/26.12/`). From that point any local Maven project can depend on it.
 
 If you only need the jar without running tests:
 
@@ -30,26 +30,29 @@ mvn clean install -DskipTests
 
 Once `aspose-pdf` is in your local Maven repo (or, eventually, on Maven Central), add it to your project.
 
+The coordinates below match the local source build's `pdf/pom.xml`. The
+separate public-build POM uses `org.aspose:aspose-pdf-foss:26.12.0`.
+
 **Maven:**
 
 ```xml
 <dependency>
     <groupId>org.aspose</groupId>
     <artifactId>aspose-pdf</artifactId>
-    <version>26.8</version>
+    <version>26.12</version>
 </dependency>
 ```
 
 **Gradle (Groovy DSL):**
 
 ```groovy
-implementation 'org.aspose:aspose-pdf:26.8'
+implementation 'org.aspose:aspose-pdf:26.12'
 ```
 
 **Gradle (Kotlin DSL):**
 
 ```kotlin
-implementation("org.aspose:aspose-pdf:26.8")
+implementation("org.aspose:aspose-pdf:26.12")
 ```
 
 No further dependencies are needed. The library uses only the standard Java platform (`java.*`, `javax.crypto`, `javax.imageio`, `javax.xml.*`).
