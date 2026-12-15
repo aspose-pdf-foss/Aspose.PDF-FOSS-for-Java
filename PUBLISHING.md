@@ -40,6 +40,37 @@ class new to the API surface), e.g. `Document.addOptionalContentGroup`, `Page.ad
 `Font.measureString`, `FormEditor.setFieldAppearance`, `Stamp.setImageSize`. A grounded
 changelog entry is proposed separately; this file does not edit `CHANGELOG.md`.
 
+### Version bump: 26.11.0 -> 26.12.0 (2026-12-15, republication)
+
+`--mode=republish`. The upstream commit `710b1c7` ("Version *26.12*", merged into
+`f592d414` "Release 26.12") bumped the pom `<version>` to `26.12.0` itself -- together
+with a complete `[26.12]` CHANGELOG entry (Added/Changed/Fixed/Maven Coordinates
+sections, matching this pipeline's own expected shape) -- before this S-110 run started.
+No pom.xml element other than `<version>` changed in this release (groupId, artifactId,
+plugins including `waitUntil=validated`, and the description are as audited in the
+2026-08-21 hardening pass; left unchanged, not re-audited into drift).
+
+Because upstream's own `[26.12]` CHANGELOG entry is already accurate, complete, and
+correctly structured, S-110 does **not** generate or prepend a second, parallel entry
+this run (unlike the 26.8.0 bump, where no such entry existed yet) -- doing so would
+duplicate the record rather than improve it. The entry was independently cross-checked
+against a real class-surface diff (fresh `/repo-scout pdf java` against `f592d414` vs.
+the `26.11.0` merged baseline): 30 new public classes, 0 removed --
+`AnnotationSelector`, `BorderPartStyle`, `CssSavingInfo`, `CssSavingStrategy`,
+`CssUrlMakingStrategy`, `CssUrlRequestInfo`, `CustomExplicitDestination`,
+`FieldNumberCurrencyFormatter`, `FieldNumberPercentFormatter`, `HtmlBorderLineType`,
+`HtmlImageSavingInfo`, `HtmlImageType`, `HtmlPageMarkupSavingInfo`,
+`HtmlPageMarkupSavingStrategy`, `ImageFilterType`, `ImageParentTypes`,
+`InvalidFormTypeOperationException`, `LineInfo`, `NodeLevelResourceType`,
+`OoxmlReadLimits`, `OoxmlZipReader`, `PdfException`, `Point3D`, `RedactionOptions`,
+`RedactionResult`, `ResourceLoadingResult`, `ResourceLoadingStrategy`,
+`ResourceSavingInfo`, `ResourceSavingStrategy`, `SharedFormScope` -- consistent with the
+CHANGELOG's own description (HTML/CSS/OOXML conversion controls, redaction, forms XML
+import/export, PDF editing). A real knowledge-update (`/knowledge-update pdf java`,
+scout + LLM enrichment + promotion) was run alongside this publish to bring the tracked
+knowledge baseline itself to `f592d414` for the separate aspose.org content-propagation
+pass (MT074 chain); its own result is recorded independently, not in this file.
+
 ### pom.xml changes (2026-08-21 hardening pass, MT036 Track B)
 
 | Element | Before | After | Required by |
@@ -83,7 +114,21 @@ Source code, README, existing `build.yml` workflow, tests, docs, and all files n
 
 Resolved since the last regeneration (2026-07-31), corrected here since PUBLISHING.md had gone stale relative to reality: README Maven badge already uses a dynamic shields.io badge (auto-resolves the live version, no hardcoded staleness); README `<dependency>` snippet already correctly shows `org.aspose:aspose-pdf-foss:26.6.0`; `LICENSE` file already exists at repo root.
 
-## Smoke Test Results
+## Smoke Test Results (26.12.0, in progress -- see Publication History for status)
+
+| Test | Result |
+|------|--------|
+| Local build (gpg.skip=true) | PASS -- real local `mvn clean package -Dgpg.skip=true -DskipTests` run (discovered JDK 21 + Maven 3.9.16 toolchain, not the Ubuntu CI job), BUILD SUCCESS, all 3 jars produced (`aspose-pdf-foss-26.12.0.jar`/`-sources.jar`/`-javadoc.jar`); jar inspected directly (1,481 classes under `org.aspose.pdf*`, both `Document` and the new `AnnotationSelector` class confirmed present) (2026-12-15) |
+| Ubuntu dry-run (workflow_dispatch) | PENDING -- Step A14, runs after this commit lands |
+| Windows dry-run (workflow_dispatch) | NOT RUN -- no self-hosted runner (`[self-hosted, Windows, maven-pilot]`) is currently registered for this repository, unchanged pre-existing gap (see 26.11.0 row below for detail) |
+| Artifact on Maven Central (HTTP 200) | PENDING -- not yet published; re-confirmed today still only `26.11.0` live (`maven-metadata.xml` latest/release = 26.11.0) |
+| Release workflow (tag push) | PENDING -- Step A15, gated on a separate, explicit operator go-ahead (irreversible once pushed) |
+| Checksums and signatures | PENDING -- Phase B, after Central serves the artifacts |
+| Fresh-environment resolution | PENDING -- Phase B |
+| JAR smoke compile (against the live Central artifact) | PENDING -- Phase B Step B2 (distinct from the local-jar class-presence check above, which already passed) |
+| C7 findings (missing classes) | PENDING -- Phase B Step B3 |
+
+### 26.11.0 (prior release, for reference)
 
 | Test | Result |
 |------|--------|
@@ -146,3 +191,4 @@ For secret rotation or recovery: contact the infrastructure team.
 | 26.8.0 | 2026-08-21 (MT036 Track C, `--mode=republish` -- first real exercise of that mode) | S-110 foss-java-publish | https://repo1.maven.org/maven2/org/aspose/aspose-pdf-foss/26.8.0/ -- **live and fully verified**: release-event workflow run [32496828313](https://github.com/aspose-pdf-foss/Aspose.PDF-FOSS-for-Java/actions/runs/32496828313) SUCCESS (Sonatype Central Portal validation confirmed via "has been validated", deploymentId `4bc0786c-f131-400f-a855-29632904f935`); repo1.maven.org sync confirmed (jar/pom/sources/javadoc all HTTP 200, `.asc`/`.sha1`/`.md5` present, `maven-metadata.xml` lists 26.8.0 as latest/release); fresh-environment `mvn dependency:get` against a clean local repo resolved and downloaded successfully; a minimal real consumer (create Document -> add TextFragment -> save -> reload from bytes -> TextFragmentAbsorber regex extract) compiled and ran correctly end-to-end. The concurrent push-event trigger for the same tag ([32496827297](https://github.com/aspose-pdf-foss/Aspose.PDF-FOSS-for-Java/actions/runs/32496827297), the dual-trigger race this design is built to handle) failed, but only because a real bug in the idempotency-marker step (fixed in commit [9076c9a](https://github.com/aspose-pdf-foss/Aspose.PDF-FOSS-for-Java/commit/9076c9a50864b20ca9f3207b5cf5505ed3f5c5f5)) let it reach a real `mvn deploy` retry, which Sonatype's own server-side duplicate-coordinate rejection caught safely -- no data-integrity impact; the release's marker asset has been manually backfilled under the correct name to match what the fixed workflow now produces on its own. |
 | 26.9.0 | 2026-10-07 (row added retroactively on 2026-11-12 -- it was not recorded when this version was published) | S-110 foss-java-publish (tag `v26.9.0` pushed after upstream PR #11) | https://repo1.maven.org/maven2/org/aspose/aspose-pdf-foss/26.9.0/ -- live; GitHub Actions run [37609985634](https://github.com/aspose-pdf-foss/Aspose.PDF-FOSS-for-Java/actions/runs/37609985634) (tag-push trigger) SUCCESS; GitHub Release `v26.9.0` exists. |
 | 26.11.0 | 2026-11-12 (`--mode=republish`) | S-110 foss-java-publish (tag `v26.11.0` pushed at upstream commit `3c6bd62b038c`) | https://repo1.maven.org/maven2/org/aspose/aspose-pdf-foss/26.11.0/ -- **live and independently verified**: run [43220263446](https://github.com/aspose-pdf-foss/Aspose.PDF-FOSS-for-Java/actions/runs/43220263446) SUCCESS (single publish run; Sonatype deploymentId `d8f99989-a228-415f-be18-76245ae00b23` validated); jar, pom, sources, javadoc, `.asc` and `.sha1` all HTTP 200; jar and pom SHA-1 match; 4 signatures verified Good against key `E176D5CBCA1DCC62` in an isolated keyring; `maven-metadata.xml` latest/release = 26.11.0; fresh-environment `mvn dependency:get` OK; consumer smoke test PASS (see Smoke Test Results). |
+| 26.12.0 | IN PROGRESS, started 2026-12-15 (`--mode=republish`) | S-110 foss-java-publish | **not yet published** -- Phase A steps A1-A11 complete (routing confirmed via live Maven Central + PUBLISHING.md signals; Sonatype credentials validated against the real Portal; repo cloned at `f592d414`; pom.xml/.gitignore/workflow all already correct, no changes needed; local build BUILD SUCCESS). Remaining: A12 (GitHub secrets), A13 (commit+push this file), A14 (Ubuntu dry-run), then an explicit, separate operator go-ahead before A15's tag push (irreversible) and A16's Central confirmation poll. This row will be updated again once those complete. |
